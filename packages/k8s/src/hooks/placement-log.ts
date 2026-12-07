@@ -88,13 +88,15 @@ export function maskNodeName(name: string | undefined): string {
 }
 
 /**
- * Renders rows as a k9s-like framed block:
+ * Renders rows as a k9s-like framed block: top and bottom rules close with a
+ * corner, rows have no side bars so no trailing whitespace is needed, and every
+ * value starts in the same column.
  *
  * ```
- * ┌─ runner-container-hooks ──────────────────────────────
+ * ┌─ runner-container-hooks ──────────────────────────────┐
  *   scale set   linux-aarch64-a3-800i-feds-2
  *   runner node xxx.xxx.xxx.155
- * └───────────────────────────────────────────────────────
+ * └───────────────────────────────────────────────────────┘
  * ```
  *
  * Rows with an empty value are dropped so a partially-known placement still
@@ -109,7 +111,7 @@ export function renderPlacementBox(
     .map(row => ({
       label: row.label,
       value: truncate(
-        `${row.value}`.replace(/\s+/g, ' ').trim(),
+        `${row.value}`.replace(/[\r\n\t]+/g, ' ').trim(),
         MAX_VALUE_LENGTH
       )
     }))
@@ -122,15 +124,15 @@ export function renderPlacementBox(
   const labelWidth = Math.max(...normalized.map(row => row.label.length))
   const valueWidth = Math.max(...normalized.map(row => row.value.length))
   // '  ' + label + '  ' + value
-  const minWidth = 4 + labelWidth + valueWidth
-  // Keep at least two dashes after the title on the top rule.
-  const totalWidth = Math.max(minWidth, title.length + 6)
+  const contentWidth = 4 + labelWidth + valueWidth
+  // '┌─ <title> ' + dashes + '┐' needs at least one dash after the title
+  const totalWidth = Math.max(contentWidth, title.length + 6)
 
-  const lines = [`┌─ ${title} ${'─'.repeat(totalWidth - title.length - 4)}`]
+  const lines = [`┌─ ${title} ${'─'.repeat(totalWidth - title.length - 5)}┐`]
   for (const row of normalized) {
     lines.push(`  ${row.label.padEnd(labelWidth)}  ${row.value}`)
   }
-  lines.push(`└${'─'.repeat(totalWidth - 1)}`)
+  lines.push(`└${'─'.repeat(totalWidth - 2)}┘`)
 
   return lines.join('\n')
 }

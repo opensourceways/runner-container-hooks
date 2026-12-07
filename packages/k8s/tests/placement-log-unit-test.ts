@@ -69,23 +69,26 @@ describe('renderPlacementBox', () => {
     ])
     const lines = box.split('\n')
     expect(lines).toHaveLength(4)
-    expect(lines[0]).toBe('┌─ runner-container-hooks ──')
+    expect(lines[0]).toBe('┌─ runner-container-hooks ─┐')
     // values all start in the same column; no side bars means no padding, so
     // rows differ in length but never in where the value begins
     expect(lines[1]).toBe('  scale set    ss')
     expect(lines[2]).toBe('  runner node  10.0.0.1')
-    expect(lines[3]).toBe(`└${'─'.repeat(27)}`)
+    // both rules span the longest row
+    expect(lines[3]).toBe(`└${'─'.repeat(26)}┘`)
+    const longestRow = Math.max(...lines.map(line => line.length))
+    expect(lines[0].length).toBe(longestRow)
+    expect(lines[3].length).toBe(longestRow)
     for (const line of lines) {
       expect(line).toBe(line.trimEnd())
     }
-    // the bottom rule spans the longest row
-    const longestRow = Math.max(...lines.slice(1, 3).map(line => line.length))
-    expect(lines[3].length).toBeGreaterThanOrEqual(longestRow)
   })
 
   it('keeps the frame aligned when the title is wider than the rows', () => {
     const lines = renderPlacementBox([{ label: 'a', value: '1' }]).split('\n')
     expect(lines[0]).toContain('runner-container-hooks')
+    expect(lines[0].endsWith('┐')).toBe(true)
+    expect(lines[lines.length - 1].endsWith('┘')).toBe(true)
     expect(lines[0].length).toBe(lines[lines.length - 1].length)
     expect(lines[1]).toBe('  a  1')
   })

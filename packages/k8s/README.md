@@ -75,16 +75,16 @@ rules:
       (inside the `Initialize containers` step) describing where the job is
       being set up:
       ```
-      ┌─ runner-container-hooks ────────────────────────────────────
-        scale set   linux-aarch64-a3-800i-feds-2
-        runner pod  linux-aarch64-a3-800i-feds-2-runner-2fgtx
-        runner node xxx.xxx.xxx.155
-        job pod     ...-runner-2fgtx-workflow
-        job node    xxx.xxx.xxx.53  (+92s to Running)
-        npu         huawei.com/ascend-1980 x2
-        resources   cpu 8/8 mem 64Gi/64Gi  qos=Guaranteed
-        karmada     cluster=aiframework  policy=runner-pods ...
-      └─────────────────────────────────────────────────────────────
+      ┌─ runner-container-hooks ───────────────────────────────────────────────┐
+        scale set    linux-aarch64-a3-800i-feds-2
+        runner pod   linux-aarch64-a3-800i-feds-2-runner-2fgtx
+        runner node  xxx.xxx.xxx.155
+        job pod      linux-aarch64-a3-800i-feds-2-runner-2fgtx-workflow
+        job node     xxx.xxx.xxx.53  (+92s to Running)
+        npu          huawei.com/ascend-1980 x2
+        resources    cpu 8/8 mem 64Gi/64Gi  qos=Guaranteed
+        karmada      cluster=aiframework  policy=runner-pods  reservation=a3-n.2
+      └────────────────────────────────────────────────────────────────────────┘
       ```
       The runner pod (where `Set up job` ran) and the job pod (where the
       workflow steps run) are usually on different nodes, and for federated
