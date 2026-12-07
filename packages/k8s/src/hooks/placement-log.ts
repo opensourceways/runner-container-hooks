@@ -90,13 +90,14 @@ export function maskNodeName(name: string | undefined): string {
 /**
  * Renders rows as a k9s-like framed block: top and bottom rules close with a
  * corner, rows have no side bars so no trailing whitespace is needed, and every
- * value starts in the same column.
+ * value starts in the same column. The rules are two columns wider than the
+ * longest row, mirroring the two-space inset on the left.
  *
  * ```
- * ┌─ runner-container-hooks ──────────────────────────────┐
+ * ┌─ runner-container-hooks ────────────────────────────────┐
  *   scale set   linux-aarch64-a3-800i-feds-2
  *   runner node xxx.xxx.xxx.155
- * └───────────────────────────────────────────────────────┘
+ * └─────────────────────────────────────────────────────────┘
  * ```
  *
  * Rows with an empty value are dropped so a partially-known placement still
@@ -125,8 +126,9 @@ export function renderPlacementBox(
   const valueWidth = Math.max(...normalized.map(row => row.value.length))
   // '  ' + label + '  ' + value
   const contentWidth = 4 + labelWidth + valueWidth
-  // '┌─ <title> ' + dashes + '┐' needs at least one dash after the title
-  const totalWidth = Math.max(contentWidth, title.length + 6)
+  // The rules are two columns wider than the longest row so the frame has the
+  // same two-column inset on the right as the rows have on the left.
+  const totalWidth = Math.max(contentWidth + 2, title.length + 6)
 
   const lines = [`┌─ ${title} ${'─'.repeat(totalWidth - title.length - 5)}┐`]
   for (const row of normalized) {

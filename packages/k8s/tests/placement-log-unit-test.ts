@@ -74,14 +74,32 @@ describe('renderPlacementBox', () => {
     // rows differ in length but never in where the value begins
     expect(lines[1]).toBe('  scale set    ss')
     expect(lines[2]).toBe('  runner node  10.0.0.1')
-    // both rules span the longest row
+    // both rules span the longest line (here the title is wider than the rows)
     expect(lines[3]).toBe(`└${'─'.repeat(26)}┘`)
-    const longestRow = Math.max(...lines.map(line => line.length))
-    expect(lines[0].length).toBe(longestRow)
-    expect(lines[3].length).toBe(longestRow)
+    const longestLine = Math.max(...lines.map(line => line.length))
+    expect(lines[0].length).toBe(longestLine)
+    expect(lines[3].length).toBe(longestLine)
     for (const line of lines) {
       expect(line).toBe(line.trimEnd())
     }
+  })
+
+  it('makes the rules two columns wider than the longest row', () => {
+    const lines = renderPlacementBox(
+      [
+        { label: 'a', value: '1' },
+        { label: 'bb', value: '22' }
+      ],
+      't'
+    ).split('\n')
+    // rows: '  a   1' (7) and '  bb  22' (8)
+    expect(lines[1]).toBe('  a   1')
+    expect(lines[2]).toBe('  bb  22')
+    // rules: 8 + 2 = 10, i.e. the same two-column inset on both sides
+    expect(lines[0]).toBe('┌─ t ────┐')
+    expect(lines[3]).toBe(`└${'─'.repeat(8)}┘`)
+    expect(lines[0].length).toBe(10)
+    expect(lines[0].length).toBe(lines[2].length + 2)
   })
 
   it('keeps the frame aligned when the title is wider than the rows', () => {
