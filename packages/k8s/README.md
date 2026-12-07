@@ -75,16 +75,16 @@ rules:
       (inside the `Initialize containers` step) describing where the job is
       being set up:
       ```
-      ┌─ runner-container-hooks ──────────────────────────────────┐
-      │ scale set   linux-aarch64-a3-800i-feds-2                  │
-      │ runner pod  linux-aarch64-a3-800i-feds-2-runner-2fgtx     │
-      │ runner node 192.168.0.155                                 │
-      │ job pod     ...-runner-2fgtx-workflow                     │
-      │ job node    192.168.0.53  (+92s to Running)               │
-      │ npu         huawei.com/ascend-1980 x2                     │
-      │ resources   cpu 8/8 mem 64Gi/64Gi  qos=Guaranteed         │
-      │ karmada     cluster=aiframework  policy=runner-pods ...   │
-      └───────────────────────────────────────────────────────────┘
+      ┌─ runner-container-hooks ────────────────────────────────────
+        scale set   linux-aarch64-a3-800i-feds-2
+        runner pod  linux-aarch64-a3-800i-feds-2-runner-2fgtx
+        runner node xxx.xxx.xxx.155
+        job pod     ...-runner-2fgtx-workflow
+        job node    xxx.xxx.xxx.53  (+92s to Running)
+        npu         huawei.com/ascend-1980 x2
+        resources   cpu 8/8 mem 64Gi/64Gi  qos=Guaranteed
+        karmada     cluster=aiframework  policy=runner-pods ...
+      └─────────────────────────────────────────────────────────────
       ```
       The runner pod (where `Set up job` ran) and the job pod (where the
       workflow steps run) are usually on different nodes, and for federated
@@ -97,9 +97,12 @@ rules:
       carries the execution cluster); the full arc-fedsched decision record
       (queue time, grant node/units) lives on the `ResourceBinding` in the
       Karmada control plane and is not reachable from the job.
-      This needs no extra RBAC — it only reads pods in the runner's own
-      namespace. Default `true`; set to `false` if node names must not appear in
-      the job log (node names are internal IPs on some clusters).
+      Node names are masked to their last octet (`192.168.0.53` →
+      `xxx.xxx.xxx.53`) because on these clusters the node name is the node IP
+      and some repositories using these runners are public; the last octet still
+      identifies the node within a cluster. Non-IPv4 node names are printed
+      unchanged. This needs no extra RBAC — it only reads pods in the runner's
+      own namespace. Default `true`; set to `false` to omit the block entirely.
 
 
 ## Limitations

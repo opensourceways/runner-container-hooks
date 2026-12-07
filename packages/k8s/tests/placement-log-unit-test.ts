@@ -1,6 +1,7 @@
 import {
   jobPlacementRows,
   karmadaPlacementRow,
+  maskNodeName,
   placementLoggingEnabled,
   renderPlacementBox,
   runnerPlacementRows,
@@ -68,22 +69,25 @@ describe('renderPlacementBox', () => {
     ])
     const lines = box.split('\n')
     expect(lines).toHaveLength(4)
-    expect(lines[0].startsWith('┌─ runner-container-hooks ')).toBe(true)
-    expect(lines[0].endsWith('┐')).toBe(true)
-    expect(lines[1]).toBe('│ scale set    ss         │')
-    expect(lines[2]).toBe('│ runner node  10.0.0.1   │')
-    expect(lines[3].startsWith('└')).toBe(true)
-    expect(lines[3].endsWith('┘')).toBe(true)
-    // every rendered line must have the same display width
-    const widths = new Set(lines.map(line => line.length))
-    expect(widths.size).toBe(1)
+    expect(lines[0]).toBe('┌─ runner-container-hooks ──')
+    // values all start in the same column; no side bars means no padding, so
+    // rows differ in length but never in where the value begins
+    expect(lines[1]).toBe('  scale set    ss')
+    expect(lines[2]).toBe('  runner node  10.0.0.1')
+    expect(lines[3]).toBe(`└${'─'.repeat(27)}`)
+    for (const line of lines) {
+      expect(line).toBe(line.trimEnd())
+    }
+    // the bottom rule spans the longest row
+    const longestRow = Math.max(...lines.slice(1, 3).map(line => line.length))
+    expect(lines[3].length).toBeGreaterThanOrEqual(longestRow)
   })
 
   it('keeps the frame aligned when the title is wider than the rows', () => {
     const lines = renderPlacementBox([{ label: 'a', value: '1' }]).split('\n')
-    const widths = new Set(lines.map(line => line.length))
-    expect(widths.size).toBe(1)
     expect(lines[0]).toContain('runner-container-hooks')
+    expect(lines[0].length).toBe(lines[lines.length - 1].length)
+    expect(lines[1]).toBe('  a  1')
   })
 
   it('drops empty rows and returns an empty string when nothing is left', () => {
@@ -124,7 +128,7 @@ describe('runnerPlacementRows', () => {
         label: 'runner pod',
         value: 'linux-aarch64-a3-800i-feds-2-runner-2fgtx'
       },
-      { label: 'runner node', value: '192.168.0.155' }
+      { label: 'runner node', value: 'xxx.xxx.xxx.155' }
     ])
   })
 
@@ -154,7 +158,7 @@ describe('jobPlacementRows', () => {
         label: 'job pod',
         value: 'linux-aarch64-a3-800i-feds-2-runner-2fgtx-workflow'
       },
-      { label: 'job node', value: '192.168.0.53  (+92s to Running)' },
+      { label: 'job node', value: 'xxx.xxx.xxx.53  (+92s to Running)' },
       { label: 'npu', value: 'huawei.com/ascend-1980 x2' },
       {
         label: 'resources',
@@ -237,6 +241,22 @@ describe('karmadaPlacementRow', () => {
 
   it('returns nothing without a runner pod', () => {
     expect(karmadaPlacementRow(undefined, jobPod())).toEqual([])
+  })
+})
+
+describe('maskNodeName', () => {
+  it('keeps only the last octet of an IPv4 node name', () => {
+    expect(maskNodeName('192.168.0.155')).toBe('xxx.xxx.xxx.155')
+    expect(maskNodeName('10.1.2.3')).toBe('xxx.xxx.xxx.3')
+  })
+
+  it('leaves non-IPv4 node names alone', () => {
+    expect(maskNodeName('node-a3-01')).toBe('node-a3-01')
+  })
+
+  it('reports a missing node name', () => {
+    expect(maskNodeName(undefined)).toBe('(unknown)')
+    expect(maskNodeName('')).toBe('(unknown)')
   })
 })
 

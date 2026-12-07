@@ -35,6 +35,8 @@ const KARMADA_EXECUTION_SPACE_PREFIX = 'karmada-es-'
 
 const FALSE_LIKE = new Set(['0', 'false', 'no', 'off'])
 
+const IPV4_PATTERN = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/
+
 /** Resources that mean "NPU" on Ascend clusters (a2/a3 and A5 naming). */
 const NPU_RESOURCE_KEYS = new Set([
   'huawei.com/ascend-1980',
@@ -68,13 +70,31 @@ function truncate(value: string, max: number): string {
 }
 
 /**
+ * Node names on these clusters are node IPs and some of the repositories using
+ * these runners are public, so only the last octet is kept: `192.168.0.53`
+ * becomes `xxx.xxx.xxx.53`. The last octet still identifies the node uniquely
+ * within a cluster, while the internal subnet is not published. Non-IPv4 node
+ * names are printed unchanged.
+ */
+export function maskNodeName(name: string | undefined): string {
+  if (!name) {
+    return '(unknown)'
+  }
+  const match = IPV4_PATTERN.exec(name)
+  if (!match) {
+    return name
+  }
+  return `xxx.xxx.xxx.${match[4]}`
+}
+
+/**
  * Renders rows as a k9s-like framed block:
  *
  * ```
- * ┌─ runner-container-hooks ───────────────────────────────┐
- * │ scale set   linux-aarch64-a3-800i-feds-2               │
- * │ runner node 192.168.0.155                              │
- * └────────────────────────────────────────────────────────┘
+ * ┌─ runner-container-hooks ──────────────────────────────
+ *   scale set   linux-aarch64-a3-800i-feds-2
+ *   runner node xxx.xxx.xxx.155
+ * └───────────────────────────────────────────────────────
  * ```
  *
  * Rows with an empty value are dropped so a partially-known placement still
@@ -101,24 +121,16 @@ export function renderPlacementBox(
 
   const labelWidth = Math.max(...normalized.map(row => row.label.length))
   const valueWidth = Math.max(...normalized.map(row => row.value.length))
-  // '│ ' + label + '  ' + value + ' │'
-  const totalWidth = Math.max(
-    6 + labelWidth + valueWidth,
-    title.length + 5 // keep room for '┌─ <title> ┐'
-  )
-  const paddedValueWidth = totalWidth - 6 - labelWidth
+  // '  ' + label + '  ' + value
+  const minWidth = 4 + labelWidth + valueWidth
+  // Keep at least two dashes after the title on the top rule.
+  const totalWidth = Math.max(minWidth, title.length + 6)
 
-  const headPrefix = `┌─ ${title} `
-  const headFill = '─'.repeat(Math.max(0, totalWidth - headPrefix.length - 1))
-  const lines = [`${headPrefix}${headFill}┐`]
+  const lines = [`┌─ ${title} ${'─'.repeat(totalWidth - title.length - 4)}`]
   for (const row of normalized) {
-    lines.push(
-      `│ ${row.label.padEnd(labelWidth)}  ${row.value.padEnd(
-        paddedValueWidth
-      )} │`
-    )
+    lines.push(`  ${row.label.padEnd(labelWidth)}  ${row.value}`)
   }
-  lines.push(`└${'─'.repeat(Math.max(0, totalWidth - 2))}┘`)
+  lines.push(`└${'─'.repeat(totalWidth - 1)}`)
 
   return lines.join('\n')
 }
@@ -147,7 +159,9 @@ export function runnerPlacementRows(
   }
   rows.push({
     label: 'runner node',
-    value: runnerPod.spec?.nodeName || '(unscheduled)'
+    value: runnerPod.spec?.nodeName
+      ? maskNodeName(runnerPod.spec.nodeName)
+      : '(unscheduled)'
   })
 
   return rows
@@ -168,7 +182,7 @@ export function jobPlacementRows(
 
   const rows: PlacementRow[] = [{ label: 'job pod', value: podName }]
 
-  const node = pod?.spec?.nodeName
+  const node = pod?.spec?.nodeName ? maskNodeName(pod.spec.nodeName) : undefined
   let nodeValue =
     node || (pod ? `(${pod.status?.phase ?? 'unscheduled'})` : '(unknown)')
   if (node && timeToRunningMs !== undefined && timeToRunningMs > 0) {
@@ -353,7 +367,9 @@ export async function logStepPlacement(
   }
   try {
     const pod = await readPodSafe(podName)
-    const node = pod?.spec?.nodeName || '(unknown)'
+    const node = pod?.spec?.nodeName
+      ? maskNodeName(pod.spec.nodeName)
+      : '(unknown)'
     const imagePart = image ? `  image=${image}` : ''
     core.info(`[placement] step pod=${podName}  node=${node}${imagePart}`)
   } catch (err) {
