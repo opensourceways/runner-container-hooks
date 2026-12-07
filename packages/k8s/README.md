@@ -71,6 +71,35 @@ rules:
       tag, invalid credentials, missing repository) are detected from the
       waiting message and still fail immediately. Set to `0` to fail as soon as
       the pull failure is observed (the previous behavior).
+    - `ACTIONS_RUNNER_K8S_LOG_PLACEMENT` — print a framed block to the job log
+      (inside the `Initialize containers` step) describing where the job is
+      being set up:
+      ```
+      ┌─ runner-container-hooks ──────────────────────────────────┐
+      │ scale set   linux-aarch64-a3-800i-feds-2                  │
+      │ runner pod  linux-aarch64-a3-800i-feds-2-runner-2fgtx     │
+      │ runner node 192.168.0.155                                 │
+      │ job pod     ...-runner-2fgtx-workflow                     │
+      │ job node    192.168.0.53  (+92s to Running)               │
+      │ npu         huawei.com/ascend-1980 x2                     │
+      │ resources   cpu 8/8 mem 64Gi/64Gi  qos=Guaranteed         │
+      │ karmada     cluster=aiframework  policy=runner-pods ...   │
+      └───────────────────────────────────────────────────────────┘
+      ```
+      The runner pod (where `Set up job` ran) and the job pod (where the
+      workflow steps run) are usually on different nodes, and for federated
+      scale sets even in different clusters, so a failing job otherwise gives no
+      clue about where it was supposed to run. The block is printed on both the
+      success and the failure path. Container step pods additionally log a
+      single `[placement] step pod=... node=...` line each, since they create a
+      fresh pod per step. The `karmada` row is derived from the annotations
+      Karmada stamps onto the member-cluster pod (`work.karmada.io/namespace`
+      carries the execution cluster); the full arc-fedsched decision record
+      (queue time, grant node/units) lives on the `ResourceBinding` in the
+      Karmada control plane and is not reachable from the job.
+      This needs no extra RBAC — it only reads pods in the runner's own
+      namespace. Default `true`; set to `false` if node names must not appear in
+      the job log (node names are internal IPs on some clusters).
 
 
 ## Limitations

@@ -1,0 +1,366 @@
+import * as core from '@actions/core'
+import * as k8s from '@kubernetes/client-node'
+import { getPodByName } from '../k8s'
+import { getRunnerPodName, JOB_CONTAINER_NAME } from './constants'
+
+/**
+ * Placement logging.
+ *
+ * The runner pod and the job pod usually land on different nodes, and with the
+ * federated (Karmada + arc-fedsched) scale sets they can even land in different
+ * clusters. When a job fails inside "Initialize containers" the log otherwise
+ * says nothing about WHERE it was supposed to run, which makes triage painful.
+ *
+ * These helpers print a small framed block to the job log (via `core.info`, so
+ * it is visible without `ACTIONS_STEP_DEBUG`) describing:
+ *   - the runner pod: scale set, name, node
+ *   - the job pod: name, node, NPU/CPU/memory requests, QoS class
+ *   - Karmada bookkeeping visible on the member-cluster pod (execution cluster,
+ *     propagation policy, node reservation group)
+ *
+ * Everything here is best-effort: a missing RBAC permission, a pod that is
+ * already gone or an unexpected API shape must never fail the job.
+ */
+
+export const ENV_LOG_PLACEMENT = 'ACTIONS_RUNNER_K8S_LOG_PLACEMENT'
+
+/** Longest value rendered inside the box; longer values are ellipsized. */
+const MAX_VALUE_LENGTH = 96
+
+/** Tolerations written by arc-fedsched to mark the reserved node group. */
+const RESERVATION_TAINT_KEY = 'ascend-ci.com/reserved'
+
+/** Karmada prefixes the execution-space namespace with this string. */
+const KARMADA_EXECUTION_SPACE_PREFIX = 'karmada-es-'
+
+const FALSE_LIKE = new Set(['0', 'false', 'no', 'off'])
+
+/** Resources that mean "NPU" on Ascend clusters (a2/a3 and A5 naming). */
+const NPU_RESOURCE_KEYS = new Set([
+  'huawei.com/ascend-1980',
+  'huawei.com/Ascend910',
+  'huawei.com/npu'
+])
+
+export interface PlacementRow {
+  label: string
+  value: string
+}
+
+/**
+ * Placement logging is on by default; `ACTIONS_RUNNER_K8S_LOG_PLACEMENT=false`
+ * turns it off. Unrecognized values keep the default (on) so a typo never
+ * silently removes diagnostics.
+ */
+export function placementLoggingEnabled(): boolean {
+  const raw = (process.env[ENV_LOG_PLACEMENT] ?? '').trim().toLowerCase()
+  if (!raw) {
+    return true
+  }
+  return !FALSE_LIKE.has(raw)
+}
+
+function truncate(value: string, max: number): string {
+  if (value.length <= max) {
+    return value
+  }
+  return `${value.slice(0, max - 3)}...`
+}
+
+/**
+ * Renders rows as a k9s-like framed block:
+ *
+ * ```
+ * ┌─ runner-container-hooks ───────────────────────────────┐
+ * │ scale set   linux-aarch64-a3-800i-feds-2               │
+ * │ runner node 192.168.0.155                              │
+ * └────────────────────────────────────────────────────────┘
+ * ```
+ *
+ * Rows with an empty value are dropped so a partially-known placement still
+ * renders without blank holes. Returns '' when nothing is left to print.
+ */
+export function renderPlacementBox(
+  rows: PlacementRow[],
+  title = 'runner-container-hooks'
+): string {
+  const normalized = rows
+    .filter(row => row && row.value !== undefined && row.value !== null)
+    .map(row => ({
+      label: row.label,
+      value: truncate(
+        `${row.value}`.replace(/\s+/g, ' ').trim(),
+        MAX_VALUE_LENGTH
+      )
+    }))
+    .filter(row => row.value.length > 0)
+
+  if (normalized.length === 0) {
+    return ''
+  }
+
+  const labelWidth = Math.max(...normalized.map(row => row.label.length))
+  const valueWidth = Math.max(...normalized.map(row => row.value.length))
+  // '│ ' + label + '  ' + value + ' │'
+  const totalWidth = Math.max(
+    6 + labelWidth + valueWidth,
+    title.length + 5 // keep room for '┌─ <title> ┐'
+  )
+  const paddedValueWidth = totalWidth - 6 - labelWidth
+
+  const headPrefix = `┌─ ${title} `
+  const headFill = '─'.repeat(Math.max(0, totalWidth - headPrefix.length - 1))
+  const lines = [`${headPrefix}${headFill}┐`]
+  for (const row of normalized) {
+    lines.push(
+      `│ ${row.label.padEnd(labelWidth)}  ${row.value.padEnd(
+        paddedValueWidth
+      )} │`
+    )
+  }
+  lines.push(`└${'─'.repeat(Math.max(0, totalWidth - 2))}┘`)
+
+  return lines.join('\n')
+}
+
+/**
+ * Rows describing the pod that runs the GitHub Actions runner agent itself.
+ * Its node is where "Set up job" executed; it is NOT necessarily the node the
+ * workflow steps run on.
+ */
+export function runnerPlacementRows(
+  runnerPod: k8s.V1Pod | undefined
+): PlacementRow[] {
+  if (!runnerPod) {
+    return []
+  }
+
+  const labels = runnerPod.metadata?.labels ?? {}
+  const rows: PlacementRow[] = []
+
+  const scaleSet = labels['actions.github.com/scale-set-name']
+  if (scaleSet) {
+    rows.push({ label: 'scale set', value: scaleSet })
+  }
+  if (runnerPod.metadata?.name) {
+    rows.push({ label: 'runner pod', value: runnerPod.metadata.name })
+  }
+  rows.push({
+    label: 'runner node',
+    value: runnerPod.spec?.nodeName || '(unscheduled)'
+  })
+
+  return rows
+}
+
+/**
+ * Rows describing the pod created by `prepare_job`, i.e. where the workflow
+ * steps actually execute.
+ */
+export function jobPlacementRows(
+  podName: string | undefined,
+  pod: k8s.V1Pod | undefined,
+  timeToRunningMs?: number
+): PlacementRow[] {
+  if (!podName) {
+    return []
+  }
+
+  const rows: PlacementRow[] = [{ label: 'job pod', value: podName }]
+
+  const node = pod?.spec?.nodeName
+  let nodeValue =
+    node || (pod ? `(${pod.status?.phase ?? 'unscheduled'})` : '(unknown)')
+  if (node && timeToRunningMs !== undefined && timeToRunningMs > 0) {
+    nodeValue += `  (+${Math.round(timeToRunningMs / 1000)}s to Running)`
+  }
+  rows.push({ label: 'job node', value: nodeValue })
+
+  const container =
+    pod?.spec?.containers?.find(c => c.name === JOB_CONTAINER_NAME) ??
+    pod?.spec?.containers?.[0]
+  if (!container) {
+    return rows
+  }
+
+  const npu = npuResource(container)
+  if (npu) {
+    rows.push({ label: 'npu', value: `${npu.key} x${npu.count}` })
+  }
+
+  const resources = formatResources(container)
+  const qos = pod?.status?.qosClass
+  const resourcesValue = [resources, qos ? `qos=${qos}` : '']
+    .filter(part => part.length > 0)
+    .join('  ')
+  if (resourcesValue) {
+    rows.push({ label: 'resources', value: resourcesValue })
+  }
+
+  return rows
+}
+
+/**
+ * One row with what Karmada stamped onto the member-cluster runner pod. This is
+ * the only scheduling context reachable from inside the job: the full
+ * arc-fedsched decision record (queue time, grant node/units, deadline) lives on
+ * the ResourceBinding in the Karmada control plane, which the runner's
+ * ServiceAccount has no access to.
+ */
+export function karmadaPlacementRow(
+  runnerPod: k8s.V1Pod | undefined,
+  jobPod: k8s.V1Pod | undefined
+): PlacementRow[] {
+  if (!runnerPod) {
+    return []
+  }
+
+  const annotations = runnerPod.metadata?.annotations ?? {}
+  const parts: string[] = []
+
+  const workNamespace = annotations['work.karmada.io/namespace']
+  if (workNamespace) {
+    const cluster = workNamespace.startsWith(KARMADA_EXECUTION_SPACE_PREFIX)
+      ? workNamespace.slice(KARMADA_EXECUTION_SPACE_PREFIX.length)
+      : workNamespace
+    parts.push(`cluster=${cluster}`)
+  } else {
+    parts.push('cluster=(not Karmada-managed)')
+  }
+
+  const policy = annotations['propagationpolicy.karmada.io/name']
+  if (policy) {
+    parts.push(`policy=${policy}`)
+  }
+
+  const reservation = reservationGroup(runnerPod) ?? reservationGroup(jobPod)
+  if (reservation) {
+    parts.push(`reservation=${reservation}`)
+  }
+
+  return [{ label: 'karmada', value: parts.join('  ') }]
+}
+
+function reservationGroup(pod: k8s.V1Pod | undefined): string | undefined {
+  const toleration = pod?.spec?.tolerations?.find(
+    t => t.key === RESERVATION_TAINT_KEY
+  )
+  return toleration?.value || undefined
+}
+
+function npuResource(
+  container: k8s.V1Container
+): { key: string; count: string } | undefined {
+  const requests = container.resources?.requests ?? {}
+  const limits = container.resources?.limits ?? {}
+  const keys = [...Object.keys(requests), ...Object.keys(limits)]
+  for (const key of keys) {
+    if (!NPU_RESOURCE_KEYS.has(key) && !/npu|ascend/i.test(key)) {
+      continue
+    }
+    const count = limits[key] ?? requests[key]
+    if (count !== undefined) {
+      return { key, count: `${count}` }
+    }
+  }
+  return undefined
+}
+
+function formatResources(container: k8s.V1Container): string {
+  const requests = container.resources?.requests ?? {}
+  const limits = container.resources?.limits ?? {}
+  const parts: string[] = []
+  if (requests.cpu || limits.cpu) {
+    parts.push(`cpu ${requests.cpu ?? '-'}/${limits.cpu ?? '-'}`)
+  }
+  if (requests.memory || limits.memory) {
+    parts.push(`mem ${requests.memory ?? '-'}/${limits.memory ?? '-'}`)
+  }
+  return parts.join(' ')
+}
+
+async function readPodSafe(name: string): Promise<k8s.V1Pod | undefined> {
+  try {
+    return await getPodByName(name)
+  } catch (err) {
+    core.debug(
+      `[placement] could not read pod ${name}: ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    )
+    return undefined
+  }
+}
+
+/**
+ * Collects placement facts while `prepare_job` runs and prints a single framed
+ * block once the outcome is known (success or failure), so a failed job still
+ * shows where the runner was.
+ */
+export class PlacementTracker {
+  jobPodName?: string
+
+  private readonly startedAt = Date.now()
+  private timeToRunningMs?: number
+
+  /** Called once the job pod is Running, to report the setup latency. */
+  markRunning(): void {
+    if (this.timeToRunningMs === undefined) {
+      this.timeToRunningMs = Date.now() - this.startedAt
+    }
+  }
+
+  /** Never throws: placement logging must not break the hook. */
+  async emit(): Promise<void> {
+    if (!placementLoggingEnabled()) {
+      return
+    }
+    try {
+      const runnerPod = await readPodSafe(getRunnerPodName())
+      const jobPod = this.jobPodName
+        ? await readPodSafe(this.jobPodName)
+        : undefined
+      const rows: PlacementRow[] = [
+        ...runnerPlacementRows(runnerPod),
+        ...jobPlacementRows(this.jobPodName, jobPod, this.timeToRunningMs),
+        ...karmadaPlacementRow(runnerPod, jobPod)
+      ]
+      const box = renderPlacementBox(rows)
+      if (box) {
+        core.info(box)
+      }
+    } catch (err) {
+      core.debug(
+        `[placement] failed to describe placement: ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      )
+    }
+  }
+}
+
+/**
+ * Prints a single line for a container step pod. Steps create a fresh pod each
+ * time, so a full box per step would drown the log; the useful fact is simply
+ * which node the step ran on.
+ */
+export async function logStepPlacement(
+  podName: string,
+  image?: string
+): Promise<void> {
+  if (!placementLoggingEnabled()) {
+    return
+  }
+  try {
+    const pod = await readPodSafe(podName)
+    const node = pod?.spec?.nodeName || '(unknown)'
+    const imagePart = image ? `  image=${image}` : ''
+    core.info(`[placement] step pod=${podName}  node=${node}${imagePart}`)
+  } catch (err) {
+    core.debug(
+      `[placement] failed to describe step pod ${podName}: ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    )
+  }
+}
