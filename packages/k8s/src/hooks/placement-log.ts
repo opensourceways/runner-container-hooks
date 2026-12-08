@@ -27,6 +27,14 @@ export const ENV_LOG_PLACEMENT = 'ACTIONS_RUNNER_K8S_LOG_PLACEMENT'
 /** Longest value rendered inside the box; longer values are ellipsized. */
 const MAX_VALUE_LENGTH = 96
 
+/**
+ * ANSI SGR sequences, the only formatting the Actions log understands. They are
+ * zero-width, so they are applied *after* the column widths are computed and
+ * never change the alignment of the frame.
+ */
+const ANSI_BOLD = '\u001b[1m'
+const ANSI_RESET = '\u001b[0m'
+
 /** Tolerations written by arc-fedsched to mark the reserved node group. */
 const RESERVATION_TAINT_KEY = 'ascend-ci.com/reserved'
 
@@ -47,6 +55,13 @@ const NPU_RESOURCE_KEYS = new Set([
 export interface PlacementRow {
   label: string
   value: string
+  /** Render the whole value in bold. */
+  bold?: boolean
+  /**
+   * Substrings of the value to render in bold, for rows that mix an important
+   * field with secondary ones (e.g. `cluster=` inside the `karmada` row).
+   */
+  boldParts?: string[]
 }
 
 /**
@@ -102,6 +117,10 @@ export function maskNodeName(name: string | undefined): string {
  *
  * Rows with an empty value are dropped so a partially-known placement still
  * renders without blank holes. Returns '' when nothing is left to print.
+ *
+ * `bold` / `boldParts` values are wrapped in ANSI SGR sequences after the widths
+ * have been computed, so the frame stays aligned in any viewer that renders (or
+ * strips) them.
  */
 export function renderPlacementBox(
   rows: PlacementRow[],
@@ -114,7 +133,9 @@ export function renderPlacementBox(
       value: truncate(
         `${row.value}`.replace(/[\r\n\t]+/g, ' ').trim(),
         MAX_VALUE_LENGTH
-      )
+      ),
+      bold: row.bold === true,
+      boldParts: row.boldParts ?? []
     }))
     .filter(row => row.value.length > 0)
 
@@ -132,11 +153,30 @@ export function renderPlacementBox(
 
   const lines = [`┌─ ${title} ${'─'.repeat(totalWidth - title.length - 5)}┐`]
   for (const row of normalized) {
-    lines.push(`  ${row.label.padEnd(labelWidth)}  ${row.value}`)
+    lines.push(
+      `  ${row.label.padEnd(labelWidth)}  ${emphasize(
+        row.value,
+        row.bold,
+        row.boldParts
+      )}`
+    )
   }
   lines.push(`└${'─'.repeat(totalWidth - 2)}┘`)
 
   return lines.join('\n')
+}
+
+function emphasize(value: string, bold: boolean, boldParts: string[]): string {
+  if (bold) {
+    return `${ANSI_BOLD}${value}${ANSI_RESET}`
+  }
+  let result = value
+  for (const part of boldParts) {
+    if (part) {
+      result = result.split(part).join(`${ANSI_BOLD}${part}${ANSI_RESET}`)
+    }
+  }
+  return result
 }
 
 /**
@@ -156,13 +196,14 @@ export function runnerPlacementRows(
 
   const scaleSet = labels['actions.github.com/scale-set-name']
   if (scaleSet) {
-    rows.push({ label: 'scale set', value: scaleSet })
+    rows.push({ label: 'scale set', value: scaleSet, bold: true })
   }
   if (runnerPod.metadata?.name) {
     rows.push({ label: 'runner pod', value: runnerPod.metadata.name })
   }
   rows.push({
     label: 'runner node',
+    bold: true,
     value: runnerPod.spec?.nodeName
       ? maskNodeName(runnerPod.spec.nodeName)
       : '(unscheduled)'
@@ -192,7 +233,7 @@ export function jobPlacementRows(
   if (node && timeToRunningMs !== undefined && timeToRunningMs > 0) {
     nodeValue += `  (+${Math.round(timeToRunningMs / 1000)}s to Running)`
   }
-  rows.push({ label: 'job node', value: nodeValue })
+  rows.push({ label: 'job node', value: nodeValue, bold: true })
 
   const container =
     pod?.spec?.containers?.find(c => c.name === JOB_CONTAINER_NAME) ??
@@ -235,13 +276,16 @@ export function karmadaPlacementRow(
 
   const annotations = runnerPod.metadata?.annotations ?? {}
   const parts: string[] = []
+  const boldParts: string[] = []
 
   const workNamespace = annotations['work.karmada.io/namespace']
   if (workNamespace) {
     const cluster = workNamespace.startsWith(KARMADA_EXECUTION_SPACE_PREFIX)
       ? workNamespace.slice(KARMADA_EXECUTION_SPACE_PREFIX.length)
       : workNamespace
-    parts.push(`cluster=${cluster}`)
+    const clusterPart = `cluster=${cluster}`
+    parts.push(clusterPart)
+    boldParts.push(clusterPart)
   } else {
     parts.push('cluster=(not Karmada-managed)')
   }
@@ -256,7 +300,14 @@ export function karmadaPlacementRow(
     parts.push(`reservation=${reservation}`)
   }
 
-  return [{ label: 'karmada', value: parts.join('  ') }]
+  const row: PlacementRow = {
+    label: 'karmada',
+    value: parts.join('  ')
+  }
+  if (boldParts.length > 0) {
+    row.boldParts = boldParts
+  }
+  return [row]
 }
 
 function reservationGroup(pod: k8s.V1Pod | undefined): string | undefined {

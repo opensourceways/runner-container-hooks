@@ -87,14 +87,20 @@ rules:
       └──────────────────────────────────────────────────────────────────────────┘
       ```
       The rules are two columns wider than the longest row, mirroring the
-      two-space inset on the left.
+      two-space inset on the left. The `scale set`, `runner node`, `job node`
+      and the `cluster=` part of the `karmada` row are rendered in bold with
+      ANSI SGR sequences (they are zero-width, applied after the widths are
+      computed, so the frame stays aligned; viewers that strip ANSI just show
+      plain text).
       The runner pod (where `Set up job` ran) and the job pod (where the
       workflow steps run) are usually on different nodes, and for federated
       scale sets even in different clusters, so a failing job otherwise gives no
       clue about where it was supposed to run. The block is printed on both the
-      success and the failure path. Container step pods additionally log a
-      single `[placement] step pod=... node=...` line each, since they create a
-      fresh pod per step. The `karmada` row is derived from the annotations
+      success and the failure path. Plain `run:` steps execute inside the job
+      pod and create no pod of their own; step-level container actions
+      (`uses: docker://...`) do create a fresh pod per step, so each of those
+      logs a single `[placement] step pod=... node=...` line. The `karmada` row
+      is derived from the annotations
       Karmada stamps onto the member-cluster pod (`work.karmada.io/namespace`
       carries the execution cluster); the full arc-fedsched decision record
       (queue time, grant node/units) lives on the `ResourceBinding` in the

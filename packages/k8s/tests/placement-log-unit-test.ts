@@ -141,15 +141,65 @@ describe('renderPlacementBox', () => {
   })
 })
 
+describe('bold emphasis', () => {
+  const BOLD = '\u001b[1m'
+  const RESET = '\u001b[0m'
+  const strip = (line: string): string => line.replace(/\u001b\[[0-9;]*m/g, '')
+
+  it('wraps a bold value without changing the frame width', () => {
+    const lines = renderPlacementBox(
+      [
+        { label: 'scale set', value: 'ss', bold: true },
+        { label: 'runner pod', value: 'rp' }
+      ],
+      't'
+    ).split('\n')
+    expect(lines[1]).toBe(`  ${'scale set'.padEnd(10)}  ${BOLD}ss${RESET}`)
+    expect(lines[2]).toBe(`  ${'runner pod'.padEnd(10)}  rp`)
+    const plain = lines.map(strip)
+    expect(plain[0].length).toBe(plain[1].length + 2)
+    expect(plain[3].length).toBe(plain[0].length)
+  })
+
+  it('bolds only the requested part of a value', () => {
+    const box = renderPlacementBox(
+      [
+        {
+          label: 'karmada',
+          value: 'cluster=c1  policy=p  reservation=r',
+          boldParts: ['cluster=c1']
+        }
+      ],
+      't'
+    )
+    expect(box).toContain(`${BOLD}cluster=c1${RESET}  policy=p`)
+    expect(box.match(/\u001b\[1m/g)).toHaveLength(1)
+  })
+
+  it('truncates the plain value before adding the escapes', () => {
+    const lines = renderPlacementBox([
+      { label: 'x', value: 'a'.repeat(300), bold: true }
+    ]).split('\n')
+    const plain = lines.map(strip)
+    expect(plain[1].endsWith('...')).toBe(true)
+    expect(plain[1].length).toBe(101)
+    expect(plain[0].length).toBe(plain[1].length + 2)
+  })
+})
+
 describe('runnerPlacementRows', () => {
   it('reports the scale set, pod name and node', () => {
     expect(runnerPlacementRows(runnerPod())).toEqual([
-      { label: 'scale set', value: 'linux-aarch64-a3-800i-feds-2' },
+      {
+        label: 'scale set',
+        value: 'linux-aarch64-a3-800i-feds-2',
+        bold: true
+      },
       {
         label: 'runner pod',
         value: 'linux-aarch64-a3-800i-feds-2-runner-2fgtx'
       },
-      { label: 'runner node', value: 'xxx.xxx.xxx.155' }
+      { label: 'runner node', value: 'xxx.xxx.xxx.155', bold: true }
     ])
   })
 
@@ -162,7 +212,8 @@ describe('runnerPlacementRows', () => {
     pod.spec!.nodeName = undefined
     expect(runnerPlacementRows(pod)).toContainEqual({
       label: 'runner node',
-      value: '(unscheduled)'
+      value: '(unscheduled)',
+      bold: true
     })
   })
 })
@@ -179,7 +230,11 @@ describe('jobPlacementRows', () => {
         label: 'job pod',
         value: 'linux-aarch64-a3-800i-feds-2-runner-2fgtx-workflow'
       },
-      { label: 'job node', value: 'xxx.xxx.xxx.53  (+92s to Running)' },
+      {
+        label: 'job node',
+        value: 'xxx.xxx.xxx.53  (+92s to Running)',
+        bold: true
+      },
       { label: 'npu', value: 'huawei.com/ascend-1980 x2' },
       {
         label: 'resources',
@@ -194,14 +249,15 @@ describe('jobPlacementRows', () => {
     pod.status = { phase: 'Pending' }
     expect(jobPlacementRows('wf', pod)).toContainEqual({
       label: 'job node',
-      value: '(Pending)'
+      value: '(Pending)',
+      bold: true
     })
   })
 
   it('still reports the pod name when the pod could not be read', () => {
     expect(jobPlacementRows('wf', undefined)).toEqual([
       { label: 'job pod', value: 'wf' },
-      { label: 'job node', value: '(unknown)' }
+      { label: 'job node', value: '(unknown)', bold: true }
     ])
   })
 
@@ -229,7 +285,8 @@ describe('karmadaPlacementRow', () => {
     expect(karmadaPlacementRow(runnerPod(), jobPod())).toEqual([
       {
         label: 'karmada',
-        value: 'cluster=aiframework  policy=runner-pods  reservation=a3-n.2'
+        value: 'cluster=aiframework  policy=runner-pods  reservation=a3-n.2',
+        boldParts: ['cluster=aiframework']
       }
     ])
   })
