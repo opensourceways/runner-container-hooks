@@ -408,11 +408,61 @@ function formatErrorForLog(err: unknown): string {
   return String(err)
 }
 
+// Exec requests take a different path from ordinary API calls: the apiserver
+// proxies them to kubelet:10250. When the dial to kubelet never completes, the
+// command inside the container was never started, so re-running the whole exec
+// is safe. A script that did run and exited non-zero is a real failure and must
+// never be retried, otherwise the step would execute twice.
+const EXEC_DIAL_ERROR_PATTERN =
+  /dial tcp|i\/o timeout|etimedout|error sending request|no route to host|EHOSTUNREACH|ENETUNREACH|UND_ERR_CONNECT|UND_ERR_CONNECT_TIMEOUT/i
+
+const EXEC_EXIT_CODE_PATTERN = /exit code[:\s]+\d+/i
+
+/**
+ * True when an exec failure happened while establishing the apiserver → kubelet
+ * connection, i.e. before the command inside the container could run.
+ */
+export function isExecDialError(err: unknown): boolean {
+  if (err === null || err === undefined) {
+    return false
+  }
+  const e = err as {
+    code?: unknown
+    cause?: { code?: unknown }
+    message?: unknown
+  }
+  const message = typeof e.message === 'string' ? e.message : String(err)
+  // A command that already produced an exit code has run to completion; its
+  // failure belongs to the script, not to the transport.
+  if (EXEC_EXIT_CODE_PATTERN.test(message)) {
+    return false
+  }
+  const codes = [e.code, e.cause?.code]
+  if (
+    codes.some(
+      code =>
+        typeof code === 'string' &&
+        /^(EHOSTUNREACH|ENETUNREACH|ETIMEDOUT|UND_ERR_CONNECT|UND_ERR_CONNECT_TIMEOUT)$/.test(
+          code
+        )
+    )
+  ) {
+    return true
+  }
+  return EXEC_DIAL_ERROR_PATTERN.test(message)
+}
+
 export interface RetryK8sApiCallOptions {
   attempts?: number
   baseDelayMs?: number
   maxDelayMs?: number
   timeoutMs?: number
+  /**
+   * Predicate deciding whether a failure may be retried. Defaults to
+   * isRetryableK8sApiError. Exec calls pass isExecDialError so that a command
+   * which already ran is never replayed.
+   */
+  isRetryable?: (err: unknown) => boolean
 }
 
 async function withTimeout<T>(
@@ -467,6 +517,7 @@ export async function retryK8sApiCall<T>(
   const baseDelayMs = options.baseDelayMs ?? 3000
   const maxDelayMs = options.maxDelayMs ?? 15000
   const timeoutMs = options.timeoutMs ?? 15000
+  const isRetryable = options.isRetryable ?? isRetryableK8sApiError
 
   let lastError: unknown
   for (let attempt = 1; attempt <= attempts; attempt++) {
@@ -474,7 +525,7 @@ export async function retryK8sApiCall<T>(
       return await withTimeout(operation(), timeoutMs, description)
     } catch (err) {
       lastError = err
-      if (attempt === attempts || !isRetryableK8sApiError(err)) {
+      if (attempt === attempts || !isRetryable(err)) {
         throw err
       }
       const delayMs = Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1))

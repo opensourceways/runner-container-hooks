@@ -25,6 +25,7 @@ import {
   retryK8sApiCall,
   isK8sApiNotFoundError,
   isK8sApiAlreadyExistsError,
+  isExecDialError,
   RetryK8sApiCallOptions,
   EXTERNALS_VOLUME_NAME,
   GITHUB_VOLUME_NAME,
@@ -105,6 +106,21 @@ async function createSecretIdempotently(
       retryOptions
     )
   }
+}
+
+// Exec reaches the container through the apiserver → kubelet:10250 proxy rather
+// than the regular API path, and a step can legitimately run for minutes, so the
+// per-request timeout is disabled (timeoutMs: 0) and the exec transport keeps its
+// own 30s dial budget. Exec and the cleanup/create paths must ride through the
+// same ~127s node-side blackhole, hence the same attempt budget. The retry
+// predicate is narrowed to isExecDialError: only failures that happen while
+// dialing kubelet are retried, because at that point the command never started.
+const EXEC_RETRY_OPTIONS: RetryK8sApiCallOptions = {
+  attempts: 5,
+  baseDelayMs: 1000,
+  maxDelayMs: 5000,
+  timeoutMs: 0,
+  isRetryable: isExecDialError
 }
 
 export const requiredPermissions = [
@@ -317,39 +333,45 @@ export async function execPodStep(
   command: string[],
   podName: string,
   containerName: string,
-  stdin?: stream.Readable
+  stdin?: stream.Readable,
+  retryOptions: RetryK8sApiCallOptions = EXEC_RETRY_OPTIONS
 ): Promise<number> {
-  const exec = new k8s.Exec(kc)
-
-  command = fixArgs(command)
-  return await new Promise(function (resolve, reject) {
-    exec
-      .exec(
-        namespace(),
-        podName,
-        containerName,
-        command,
-        process.stdout,
-        process.stderr,
-        stdin ?? null,
-        false /* tty */,
-        resp => {
-          core.debug(`execPodStep response: ${JSON.stringify(resp)}`)
-          if (resp.status === 'Success') {
-            resolve(resp.code || 0)
-          } else {
-            core.debug(
-              JSON.stringify({
-                message: resp?.message,
-                details: resp?.details
-              })
-            )
-            reject(new Error(resp?.message || 'execPodStep failed'))
-          }
-        }
-      )
-      .catch(e => reject(e))
-  })
+  const args = fixArgs(command)
+  return await retryK8sApiCall(
+    async () => {
+      const exec = new k8s.Exec(kc)
+      return await new Promise<number>(function (resolve, reject) {
+        exec
+          .exec(
+            namespace(),
+            podName,
+            containerName,
+            args,
+            process.stdout,
+            process.stderr,
+            stdin ?? null,
+            false /* tty */,
+            resp => {
+              core.debug(`execPodStep response: ${JSON.stringify(resp)}`)
+              if (resp.status === 'Success') {
+                resolve(resp.code || 0)
+              } else {
+                core.debug(
+                  JSON.stringify({
+                    message: resp?.message,
+                    details: resp?.details
+                  })
+                )
+                reject(new Error(resp?.message || 'execPodStep failed'))
+              }
+            }
+          )
+          .catch(e => reject(e))
+      })
+    },
+    `execPodStep(${podName}/${containerName})`,
+    retryOptions
+  )
 }
 
 // Variant of execPodStep that also captures the last `tailLines` lines of
@@ -362,10 +384,32 @@ export async function execPodStepWithOutput(
   podName: string,
   containerName: string,
   tailLines = 20,
+  stdin?: stream.Readable,
+  retryOptions: RetryK8sApiCallOptions = EXEC_RETRY_OPTIONS
+): Promise<{ code: number; output: string }> {
+  const args = fixArgs(command)
+  return await retryK8sApiCall(
+    async () =>
+      await runExecPodStepWithOutput(
+        args,
+        podName,
+        containerName,
+        tailLines,
+        stdin
+      ),
+    `execPodStepWithOutput(${podName}/${containerName})`,
+    retryOptions
+  )
+}
+
+async function runExecPodStepWithOutput(
+  command: string[],
+  podName: string,
+  containerName: string,
+  tailLines: number,
   stdin?: stream.Readable
 ): Promise<{ code: number; output: string }> {
   const exec = new k8s.Exec(kc)
-  command = fixArgs(command)
 
   // Ring buffer of the last N non-empty lines (cap to keep memory bounded).
   const buffer: string[] = []
@@ -482,6 +526,20 @@ export async function execPodStepWithOutput(
 }
 
 export async function execCalculateOutputHashSorted(
+  podName: string,
+  containerName: string,
+  command: string[],
+  retryOptions: RetryK8sApiCallOptions = EXEC_RETRY_OPTIONS
+): Promise<{ hash: string; lines: string[] }> {
+  return await retryK8sApiCall(
+    async () =>
+      await runExecCalculateOutputHashSorted(podName, containerName, command),
+    `execCalculateOutputHashSorted(${podName}/${containerName})`,
+    retryOptions
+  )
+}
+
+async function runExecCalculateOutputHashSorted(
   podName: string,
   containerName: string,
   command: string[]
