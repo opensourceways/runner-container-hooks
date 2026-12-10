@@ -30,6 +30,7 @@ import {
   JOB_CONTAINER_EXTENSION_NAME,
   JOB_CONTAINER_NAME
 } from './constants'
+import { logStepPlacement } from './placement-log'
 
 export async function runContainerStep(
   stepContainer: RunContainerStepArgs
@@ -79,6 +80,8 @@ export async function runContainerStep(
       new Set([PodPhase.PENDING, PodPhase.UNKNOWN]),
       getPrepareJobTimeoutSeconds()
     )
+
+    await logStepPlacement(podName, container.image)
 
     const runnerWorkspace = dirname(process.env.RUNNER_WORKSPACE as string)
     const githubWorkspace = process.env.GITHUB_WORKSPACE as string
