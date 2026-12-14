@@ -568,8 +568,7 @@ export async function execCpToPod(
     }
   }
 
-  let attempts = 15
-  const delay = 1000
+  let attempts = 1
   for (let i = 0; i < attempts; i++) {
     try {
       const { hash: want, lines: wantLines } =
@@ -596,35 +595,12 @@ export async function execCpToPod(
         const wantMap = new Map(
           wantLines.map(l => [l.replace(/^\d+ /, ''), l.split(' ')[0]])
         )
-        const gotMap = new Map(
-          gotLines.map(l => [l.replace(/^\d+ /, ''), l.split(' ')[0]])
-        )
-        const onlyInWant = wantLines.filter(
-          l => !gotMap.has(l.replace(/^\d+ /, ''))
-        )
-        const onlyInGot = gotLines.filter(
-          l => !wantMap.has(l.replace(/^\d+ /, ''))
-        )
-        const sizeDiff = wantLines
-          .filter(l => {
-            const name = l.replace(/^\d+ /, '')
-            return gotMap.has(name) && gotMap.get(name) !== wantMap.get(name)
-          })
-          .map(l => {
-            const name = l.replace(/^\d+ /, '')
-            return `${name}: runner=${wantMap.get(name)} pod=${gotMap.get(name)}`
-          })
-        core.debug(`[cpToPod] only in runner: ${JSON.stringify(onlyInWant)}`)
-        core.debug(`[cpToPod] only in pod:    ${JSON.stringify(onlyInGot)}`)
-        core.debug(`[cpToPod] size mismatch:  ${JSON.stringify(sizeDiff)}`)
-        await sleep(delay)
         continue
       }
 
       break
     } catch (error) {
       core.debug(`Attempt ${i + 1} failed: ${error}`)
-      await sleep(delay)
     }
   }
 }
@@ -707,8 +683,7 @@ export async function execCpFromPod(
     }
   }
 
-  let attempts = 15
-  const delay = 1000
+  let attempts = 1
   for (let i = 0; i < attempts; i++) {
     try {
       const { hash: want, lines: wantLines } =
@@ -729,41 +704,12 @@ export async function execCpFromPod(
         core.debug(
           `[cpFromPod hash mismatch attempt ${i + 1}/${attempts}] want='${want}' got='${got}'`
         )
-        core.debug(
-          `[cpFromPod] pod file count=${wantLines.length} runner file count=${gotLines.length}`
-        )
-        const wantMap = new Map(
-          wantLines.map(l => [l.replace(/^\d+ /, ''), l.split(' ')[0]])
-        )
-        const gotMap = new Map(
-          gotLines.map(l => [l.replace(/^\d+ /, ''), l.split(' ')[0]])
-        )
-        const onlyInWant = wantLines.filter(
-          l => !gotMap.has(l.replace(/^\d+ /, ''))
-        )
-        const onlyInGot = gotLines.filter(
-          l => !wantMap.has(l.replace(/^\d+ /, ''))
-        )
-        const sizeDiff = wantLines
-          .filter(l => {
-            const name = l.replace(/^\d+ /, '')
-            return gotMap.has(name) && gotMap.get(name) !== wantMap.get(name)
-          })
-          .map(l => {
-            const name = l.replace(/^\d+ /, '')
-            return `${name}: pod=${wantMap.get(name)} runner=${gotMap.get(name)}`
-          })
-        core.debug(`[cpFromPod] only in pod:    ${JSON.stringify(onlyInWant)}`)
-        core.debug(`[cpFromPod] only in runner: ${JSON.stringify(onlyInGot)}`)
-        core.debug(`[cpFromPod] size mismatch:  ${JSON.stringify(sizeDiff)}`)
-        await sleep(delay)
         continue
       }
 
       break
     } catch (error) {
       core.debug(`Attempt ${i + 1} failed: ${error}`)
-      await sleep(delay)
     }
   }
 }
