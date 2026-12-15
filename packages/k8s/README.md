@@ -71,6 +71,46 @@ rules:
       tag, invalid credentials, missing repository) are detected from the
       waiting message and still fail immediately. Set to `0` to fail as soon as
       the pull failure is observed (the previous behavior).
+    - `ACTIONS_RUNNER_K8S_LOG_PLACEMENT` — print a framed block to the job log
+      (inside the `Initialize containers` step) describing where the job is
+      being set up:
+      ```
+      ┌─ runner-container-hooks ─────────────────────────────────────────────────┐
+        scale set    linux-aarch64-a3-800i-feds-2
+        runner pod   linux-aarch64-a3-800i-feds-2-runner-2fgtx
+        runner node  xxx.xxx.xxx.155
+        job pod      linux-aarch64-a3-800i-feds-2-runner-2fgtx-workflow
+        job node     xxx.xxx.xxx.53  (+92s to Running)
+        npu          huawei.com/ascend-1980 x2
+        resources    cpu 8/8 mem 64Gi/64Gi  qos=Guaranteed
+        karmada      cluster=aiframework  policy=runner-pods  reservation=a3-n.2
+      └──────────────────────────────────────────────────────────────────────────┘
+      ```
+      The rules are two columns wider than the longest row, mirroring the
+      two-space inset on the left. The `scale set`, `runner node`, `job node`
+      and the `cluster=` part of the `karmada` row are rendered in bold with
+      ANSI SGR sequences (they are zero-width, applied after the widths are
+      computed, so the frame stays aligned; viewers that strip ANSI just show
+      plain text).
+      The runner pod (where `Set up job` ran) and the job pod (where the
+      workflow steps run) are usually on different nodes, and for federated
+      scale sets even in different clusters, so a failing job otherwise gives no
+      clue about where it was supposed to run. The block is printed on both the
+      success and the failure path. Plain `run:` steps execute inside the job
+      pod and create no pod of their own; step-level container actions
+      (`uses: docker://...`) do create a fresh pod per step, so each of those
+      logs a single `[placement] step pod=... node=...` line. The `karmada` row
+      is derived from the annotations
+      Karmada stamps onto the member-cluster pod (`work.karmada.io/namespace`
+      carries the execution cluster); the full arc-fedsched decision record
+      (queue time, grant node/units) lives on the `ResourceBinding` in the
+      Karmada control plane and is not reachable from the job.
+      Node names are masked to their last octet (`192.168.0.53` →
+      `xxx.xxx.xxx.53`) because on these clusters the node name is the node IP
+      and some repositories using these runners are public; the last octet still
+      identifies the node within a cluster. Non-IPv4 node names are printed
+      unchanged. This needs no extra RBAC — it only reads pods in the runner's
+      own namespace. Default `true`; set to `false` to omit the block entirely.
 
 
 ## Limitations

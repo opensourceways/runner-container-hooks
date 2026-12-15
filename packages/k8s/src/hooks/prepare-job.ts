@@ -33,11 +33,32 @@ import {
   getJobPodName,
   JOB_CONTAINER_NAME
 } from './constants'
+import { PlacementTracker } from './placement-log'
 import { dirname } from 'path'
 
+/**
+ * Wraps the hook body so the placement block is printed exactly once, on both
+ * the success and the failure path. A job that fails while "Initialize
+ * containers" is exactly the case where knowing the runner/job node matters.
+ */
 export async function prepareJob(
   args: PrepareJobArgs,
   responseFile
+): Promise<void> {
+  const placement = new PlacementTracker()
+  try {
+    await prepareJobImpl(args, responseFile, placement)
+  } catch (err) {
+    await placement.emit()
+    throw err
+  }
+  await placement.emit()
+}
+
+async function prepareJobImpl(
+  args: PrepareJobArgs,
+  responseFile,
+  placement: PlacementTracker
 ): Promise<void> {
   if (!args.container) {
     throw new Error('Job Container is required.')
@@ -74,6 +95,7 @@ export async function prepareJob(
   }
 
   let createdPod: k8s.V1Pod | undefined = undefined
+  placement.jobPodName = getJobPodName()
   try {
     createdPod = await createJobPod(
       getJobPodName(),
@@ -146,6 +168,7 @@ export async function prepareJob(
   core.debug(
     `Job pod created, waiting for it to come online ${createdPod?.metadata?.name}`
   )
+  placement.jobPodName = createdPod.metadata.name
 
   const runnerWorkspace = dirname(process.env.RUNNER_WORKSPACE as string)
 
@@ -169,6 +192,8 @@ export async function prepareJob(
     const detail = err instanceof Error ? err.message : String(err)
     throw new Error(`pod failed to come online:\n${detail}`)
   }
+
+  placement.markRunning()
 
   await execCpToPod(createdPod.metadata.name, runnerWorkspace, '/__w')
 
