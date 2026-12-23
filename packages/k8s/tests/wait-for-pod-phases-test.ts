@@ -393,7 +393,7 @@ describe('getPodEventErrors', () => {
     )
     const errors = await getPodEventErrors('my-pod', {
       firstSeen: new Map([['FailedMount', 0]]),
-      graceMs: 300000,
+      getGraceMs: () => 300000,
       now: 300001
     })
     expect(errors).toHaveLength(1)
@@ -411,7 +411,7 @@ describe('getPodEventErrors', () => {
     expect(
       await getPodEventErrors('my-pod', {
         firstSeen,
-        graceMs: 300000,
+        getGraceMs: () => 300000,
         now: 1000
       })
     ).toEqual([])
@@ -444,14 +444,15 @@ describe('getPodEventErrors', () => {
     expect(await getPodEventErrors('my-pod')).toEqual([])
   })
 
-  it('FailedScheduling is not in the default unrecoverable event reasons', () => {
+  it('FailedScheduling, FailedMount and FailedBinding are not immediate event failures', () => {
     expect(UNRECOVERABLE_EVENT_REASONS.has('FailedScheduling')).toBe(false)
     expect(UNRECOVERABLE_EVENT_REASONS.has('FailedMount')).toBe(false)
-    expect(UNRECOVERABLE_EVENT_REASONS.has('FailedBinding')).toBe(true)
+    expect(UNRECOVERABLE_EVENT_REASONS.has('FailedBinding')).toBe(false)
     expect(GRACE_EVENT_REASONS.has('FailedMount')).toBe(true)
+    expect(GRACE_EVENT_REASONS.has('FailedBinding')).toBe(true)
   })
 
-  it('detects FailedBinding immediately and FailedMount after grace with hints', async () => {
+  it('detects FailedBinding and FailedMount after grace with hints', async () => {
     eventSpy.mockResolvedValue(
       eventResult([
         buildEvent('FailedBinding', 'no persistent volumes available'),
@@ -459,8 +460,11 @@ describe('getPodEventErrors', () => {
       ])
     )
     const errors = await getPodEventErrors('my-pod', {
-      firstSeen: new Map([['FailedMount', 0]]),
-      graceMs: 1000,
+      firstSeen: new Map([
+        ['FailedBinding', 0],
+        ['FailedMount', 0]
+      ]),
+      getGraceMs: () => 1000,
       now: 1001
     })
     expect(errors).toHaveLength(2)
@@ -468,6 +472,23 @@ describe('getPodEventErrors', () => {
     expect(errors[0]).toContain('StorageClass')
     expect(errors[1]).toContain('  ✗ event: FailedMount')
     expect(errors[1]).toContain('PVC')
+  })
+
+  it('does not fail on FailedBinding within the grace period', async () => {
+    eventSpy.mockResolvedValue(
+      eventResult([
+        buildEvent('FailedBinding', 'no persistent volumes available')
+      ])
+    )
+    const firstSeen = new Map<string, number>()
+    expect(
+      await getPodEventErrors('my-pod', {
+        firstSeen,
+        getGraceMs: () => 300000,
+        now: 5000
+      })
+    ).toEqual([])
+    expect(firstSeen.get('FailedBinding')).toBe(5000)
   })
 
   it('ignores Normal-type events even if the reason matches', async () => {
@@ -488,7 +509,7 @@ describe('getPodEventErrors', () => {
     )
     const errors = await getPodEventErrors('my-pod', {
       firstSeen: new Map([['FailedMount', 0]]),
-      graceMs: 1000,
+      getGraceMs: () => 1000,
       now: 1001
     })
     // Only the first occurrence is kept.
