@@ -9,6 +9,7 @@ import {
   getUnrecoverableEventReasons,
   getUnrecoverableTerminatedReasons,
   getUnrecoverableWaitingReasons,
+  GRACE_EVENT_REASONS,
   parsePodPhase,
   UNRECOVERABLE_EVENT_REASONS,
   UNRECOVERABLE_TERMINATED_REASONS,
@@ -390,11 +391,31 @@ describe('getPodEventErrors', () => {
         )
       ])
     )
-    const errors = await getPodEventErrors('my-pod')
+    const errors = await getPodEventErrors('my-pod', {
+      firstSeen: new Map([['FailedMount', 0]]),
+      graceMs: 300000,
+      now: 300001
+    })
     expect(errors).toHaveLength(1)
     expect(errors[0]).toContain('  ✗ event: FailedMount (x3)')
+    expect(errors[0]).toContain('persisted for over 300s')
     expect(errors[0]).toContain('does not exist')
     expect(errors[0]).toContain('PVC')
+  })
+
+  it('does not fail on a fresh FailedMount event within the grace period', async () => {
+    eventSpy.mockResolvedValue(
+      eventResult([buildEvent('FailedMount', 'transient mount failure')])
+    )
+    const firstSeen = new Map<string, number>()
+    expect(
+      await getPodEventErrors('my-pod', {
+        firstSeen,
+        graceMs: 300000,
+        now: 1000
+      })
+    ).toEqual([])
+    expect(firstSeen.get('FailedMount')).toBe(1000)
   })
 
   it('never fast-fails on FailedScheduling, whatever the message says', async () => {
@@ -425,18 +446,23 @@ describe('getPodEventErrors', () => {
 
   it('FailedScheduling is not in the default unrecoverable event reasons', () => {
     expect(UNRECOVERABLE_EVENT_REASONS.has('FailedScheduling')).toBe(false)
-    expect(UNRECOVERABLE_EVENT_REASONS.has('FailedMount')).toBe(true)
+    expect(UNRECOVERABLE_EVENT_REASONS.has('FailedMount')).toBe(false)
     expect(UNRECOVERABLE_EVENT_REASONS.has('FailedBinding')).toBe(true)
+    expect(GRACE_EVENT_REASONS.has('FailedMount')).toBe(true)
   })
 
-  it('detects FailedBinding and FailedMount (always unrecoverable) and includes hints', async () => {
+  it('detects FailedBinding immediately and FailedMount after grace with hints', async () => {
     eventSpy.mockResolvedValue(
       eventResult([
         buildEvent('FailedBinding', 'no persistent volumes available'),
         buildEvent('FailedMount', 'volume not found')
       ])
     )
-    const errors = await getPodEventErrors('my-pod')
+    const errors = await getPodEventErrors('my-pod', {
+      firstSeen: new Map([['FailedMount', 0]]),
+      graceMs: 1000,
+      now: 1001
+    })
     expect(errors).toHaveLength(2)
     expect(errors[0]).toContain('  ✗ event: FailedBinding')
     expect(errors[0]).toContain('StorageClass')
@@ -460,8 +486,12 @@ describe('getPodEventErrors', () => {
         buildEvent('FailedMount', 'second attempt', { count: 5 })
       ])
     )
+    const errors = await getPodEventErrors('my-pod', {
+      firstSeen: new Map([['FailedMount', 0]]),
+      graceMs: 1000,
+      now: 1001
+    })
     // Only the first occurrence is kept.
-    const errors = await getPodEventErrors('my-pod')
     expect(errors).toHaveLength(1)
     expect(errors[0]).toContain('  ✗ event: FailedMount')
     expect(errors[0]).toContain('first attempt')
@@ -730,6 +760,7 @@ describe('waitForPodPhases', () => {
     jest.restoreAllMocks()
     delete process.env['ACTIONS_RUNNER_KUBERNETES_NAMESPACE']
     delete process.env['ACTIONS_RUNNER_K8S_IMAGE_PULL_GRACE_SECONDS']
+    delete process.env['ACTIONS_RUNNER_K8S_EVENT_GRACE_SECONDS']
   })
 
   it('returns once the pod reaches an awaited phase', async () => {
@@ -1062,16 +1093,46 @@ describe('waitForPodPhases', () => {
     ).rejects.toThrow(/ImagePullBackOff/)
   })
 
-  it('fast-fails on FailedMount events instead of polling to timeout', async () => {
+  it('keeps polling on a transient FailedMount event and succeeds once ready', async () => {
+    readSpy
+      .mockResolvedValueOnce(
+        podResult(
+          buildPod(PodPhase.PENDING, {
+            containerStatuses: [waitingContainer('job', 'ContainerCreating')]
+          })
+        )
+      )
+      .mockResolvedValueOnce(podResult(buildPod(PodPhase.RUNNING)))
+    eventSpy.mockResolvedValue(
+      eventResult([
+        buildEvent('FailedMount', 'transient mount failure', { count: 4 })
+      ])
+    )
+
+    await expect(
+      waitForPodPhases(
+        'my-pod',
+        new Set([PodPhase.RUNNING]),
+        new Set([PodPhase.PENDING])
+      )
+    ).resolves.toBeUndefined()
+  })
+
+  it('fast-fails on FailedMount events once the grace period expires', async () => {
     // Container is in ContainerCreating (recoverable waiting reason), but the
-    // pod has a FailedMount Warning event -- this is the hostPath-missing case.
-    readSpy.mockResolvedValue(
-      podResult(
+    // pod has a persistent FailedMount Warning event -- the hostPath-missing case.
+    process.env['ACTIONS_RUNNER_K8S_EVENT_GRACE_SECONDS'] = '5'
+    const base = Date.UTC(2026, 0, 1, 0, 0, 0)
+    let nowMs = base
+    jest.spyOn(Date, 'now').mockImplementation(() => nowMs)
+    readSpy.mockImplementation(() => {
+      nowMs += 6000
+      return podResult(
         buildPod(PodPhase.PENDING, {
           containerStatuses: [waitingContainer('job', 'ContainerCreating')]
         })
       )
-    )
+    })
     eventSpy.mockResolvedValue(
       eventResult([
         buildEvent(
@@ -1089,7 +1150,7 @@ describe('waitForPodPhases', () => {
         new Set([PodPhase.PENDING])
       )
     ).rejects.toThrow(
-      /has unrecoverable errors:[\s\S]*event: FailedMount \(x4\)/
+      /has unrecoverable errors:[\s\S]*event: FailedMount \(x4\) \(persisted for over 5s\)/
     )
   })
 

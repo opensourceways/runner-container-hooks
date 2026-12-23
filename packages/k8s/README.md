@@ -36,7 +36,9 @@ rules:
   `FailedScheduling` events are reported in diagnostics but never trigger a fast
   fail: the pod keeps queuing until the prepare-job timeout, because a single
   scheduler message often mixes normal node-affinity exclusions with real
-  capacity shortages.
+  capacity shortages. `FailedMount` events only trigger a fast fail after
+  persisting past `ACTIONS_RUNNER_K8S_EVENT_GRACE_SECONDS` (default 300s), so a
+  transient mount failure that kubelet recovers on retry does not kill the job.
 ```
 - apiGroups: [""]
   resources: ["events"]
@@ -71,6 +73,9 @@ rules:
       tag, invalid credentials, missing repository) are detected from the
       waiting message and still fail immediately. Set to `0` to fail as soon as
       the pull failure is observed (the previous behavior).
+    - `ACTIONS_RUNNER_K8S_EVENT_GRACE_SECONDS` — how long a `FailedMount`
+      event may persist before the hook fails the job (default `300`, i.e.
+      5 minutes). Set to `0` to fail on the first `FailedMount` event.
     - `ACTIONS_RUNNER_K8S_LOG_PLACEMENT` — print a framed block to the job log
       (inside the `Initialize containers` step) describing where the job is
       being set up:

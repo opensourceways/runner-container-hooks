@@ -2522,30 +2522,29 @@ export function getImagePullGraceMs(): number {
   return graceSeconds * 1000
 }
 
-// Pod *event* reasons (from the event stream, not container status) that
-// indicate a permanent failure the pod will never recover from on its own.
-// These surface as Warning events on the pod (visible via `kubectl describe`)
-// rather than in container.status.state.waiting.reason, so they need a separate
-// list + a separate (async) detection path.
-//
-//   - FailedMount: a volume cannot be mounted (e.g. hostPath `type: Directory`
-//     pointing at a path that does not exist on the node, missing PVC, missing
-//     Secret/ConfigMap volume). The container stays in `ContainerCreating`
-//     waiting state, which is NOT in UNRECOVERABLE_WAITING_REASONS, so without
-//     this check the hook polls until the 3600s timeout.
-//   - FailedBinding: a PVC could not be bound (no matching PV, storage class
-//     misconfiguration). Usually paired with FailedMount once the pod retries.
-//
-// FailedScheduling is deliberately NOT in this list: a single scheduler message
-// routinely mixes a normal "some nodes don't match the node selector" line with
-// real capacity shortages ("6 Insufficient cpu"), so matching on message text
-// cannot reliably tell a permanent failure from a transient one. Jobs waiting
-// for nodes to scale up would be killed within seconds. Such pods keep queuing
-// until the prepare job timeout instead.
-export const UNRECOVERABLE_EVENT_REASONS = new Set([
-  'FailedMount',
-  'FailedBinding'
-])
+// Pod event reasons that fail immediately; FailedScheduling is excluded as it
+// mixes normal selector exclusions with transient capacity shortages.
+export const UNRECOVERABLE_EVENT_REASONS = new Set(['FailedBinding'])
+
+// Event reasons that only fail after persisting past the grace period.
+export const GRACE_EVENT_REASONS = new Set(['FailedMount'])
+
+export const DEFAULT_EVENT_GRACE_MS = 5 * 60 * 1000
+
+export function getEventGraceMs(): number {
+  const envGraceSeconds = process.env['ACTIONS_RUNNER_K8S_EVENT_GRACE_SECONDS']
+  if (!envGraceSeconds) {
+    return DEFAULT_EVENT_GRACE_MS
+  }
+  const graceSeconds = parseInt(envGraceSeconds, 10)
+  if (Number.isNaN(graceSeconds) || graceSeconds < 0) {
+    core.warning(
+      `Event grace is invalid ("${envGraceSeconds}"): use an int >= 0, falling back to ${DEFAULT_EVENT_GRACE_MS / 1000}s`
+    )
+    return DEFAULT_EVENT_GRACE_MS
+  }
+  return graceSeconds * 1000
+}
 
 export const UNRECOVERABLE_TERMINATED_REASONS = new Set([
   'OOMKilled',
@@ -2871,13 +2870,18 @@ function getEventReasonHint(reason: string): string {
   }
 }
 
-// Inspects the pod's Warning events for reasons in UNRECOVERABLE_EVENT_REASONS.
-// FailedScheduling is intentionally not included (see the constant's comment):
-// the pod keeps queuing until the prepare job timeout. Best-effort: if events
-// cannot be listed (e.g. the optional 'events' RBAC permission is missing) it
-// returns [] instead of blocking container-level fast-fail detection.
-// Deduplicates by reason so a repeatedly-retried event is reported once.
-export async function getPodEventErrors(podName: string): Promise<string[]> {
+export interface EventGraceContext {
+  firstSeen: Map<string, number>
+  graceMs: number
+  now: number
+}
+
+// Inspects pod Warning events; immediate reasons fail now, FailedMount only
+// after persisting past the grace window. Best-effort when events are unreadable.
+export async function getPodEventErrors(
+  podName: string,
+  grace?: EventGraceContext
+): Promise<string[]> {
   const unrecoverableReasons = getUnrecoverableEventReasons()
   if (unrecoverableReasons.size === 0) {
     return []
@@ -2901,23 +2905,45 @@ export async function getPodEventErrors(podName: string): Promise<string[]> {
 
   const errors: string[] = []
   const seenReasons = new Set<string>()
+  const seenGraceReasons = new Set<string>()
   for (const e of items) {
-    if (
-      e.type !== 'Warning' ||
-      !e.reason ||
-      !unrecoverableReasons.has(e.reason)
-    ) {
+    if (e.type !== 'Warning' || !e.reason) {
       continue
     }
-    if (seenReasons.has(e.reason)) {
+    const isImmediate = unrecoverableReasons.has(e.reason)
+    const isGrace = GRACE_EVENT_REASONS.has(e.reason)
+    if ((!isImmediate && !isGrace) || seenReasons.has(e.reason)) {
       continue
+    }
+    if (!isImmediate) {
+      if (!grace) {
+        continue
+      }
+      seenGraceReasons.add(e.reason)
+      if (!grace.firstSeen.has(e.reason)) {
+        grace.firstSeen.set(e.reason, grace.now)
+      }
+      const startedAt = grace.firstSeen.get(e.reason) as number
+      if (grace.now - startedAt < grace.graceMs) {
+        continue
+      }
     }
     seenReasons.add(e.reason)
     const count = e.count && e.count > 1 ? ` (x${e.count})` : ''
-    const reason = `  ✗ event: ${e.reason}${count}`
+    const qualifier = isGrace
+      ? ` (persisted for over ${Math.round((grace?.graceMs ?? 0) / 1000)}s)`
+      : ''
+    const reason = `  ✗ event: ${e.reason}${count}${qualifier}`
     const detail = e.message ? `\n    ${e.message}` : ''
     const hint = getEventReasonHint(e.reason)
     errors.push(`${reason}${detail}\n${hint}`)
+  }
+  if (grace) {
+    for (const reason of Array.from(grace.firstSeen.keys())) {
+      if (!seenGraceReasons.has(reason)) {
+        grace.firstSeen.delete(reason)
+      }
+    }
   }
   return errors
 }
@@ -3072,14 +3098,15 @@ export function getPodConditionErrors(_pod: k8s.V1Pod): string[] {
 // attach describePodFailure diagnostics and throw.
 export async function checkUnrecoverableErrors(
   pod: k8s.V1Pod,
-  podName: string
+  podName: string,
+  eventGrace?: EventGraceContext
 ): Promise<string[]> {
   // Deterministic terminal errors on a container (e.g. ImagePullBackOff).
   const containerErrors = getContainerErrors(pod)
   // Terminated container errors (e.g. OOMKilled, non-zero exit) with hints.
   const terminatedErrors = getContainerTerminatedErrors(pod)
   // Best-effort: returns [] when the optional events RBAC permission is absent.
-  const eventErrors = await getPodEventErrors(podName)
+  const eventErrors = await getPodEventErrors(podName, eventGrace)
   // Conditions are set near-instantly by the scheduler while events may take
   // a few extra seconds to propagate, so always run the check. Deduplicate
   // against events so the same FailedScheduling isn't printed twice.
@@ -3108,6 +3135,8 @@ export async function waitForPodPhases(
   // (see evaluateImagePullFailures). Mutated in place across poll iterations.
   const imagePullFirstSeen = new Map<string, number>()
   const imagePullGraceMs = getImagePullGraceMs()
+  const eventGraceFirstSeen = new Map<string, number>()
+  const eventGraceMs = getEventGraceMs()
   let phase: PodPhase = PodPhase.UNKNOWN
   while (true) {
     let pod: k8s.V1Pod
@@ -3193,7 +3222,11 @@ export async function waitForPodPhases(
         )
       }
     }
-    const errors = await checkUnrecoverableErrors(pod, podName)
+    const errors = await checkUnrecoverableErrors(pod, podName, {
+      firstSeen: eventGraceFirstSeen,
+      graceMs: eventGraceMs,
+      now
+    })
     const allErrors = [...imagePullErrors, ...errors]
     if (allErrors.length > 0) {
       const details = await describePodFailure(podName)
