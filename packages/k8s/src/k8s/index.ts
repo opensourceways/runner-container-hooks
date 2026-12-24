@@ -672,14 +672,24 @@ const TAR_FATAL_STDERR_PATTERN =
 // are then tolerated and the listing verification throw is the safety net.
 // `stdinRedirect` is '' when the archive arrives on the exec stdin pipe or
 // '<&3' on the direct channel.
+//
+// If `cleanDestination` is true, the destination directory contents are
+// removed before extraction so the destination is an exact mirror of the
+// archive. Extracting over an existing directory leaves stale files behind
+// (tar only overwrites entries present in the archive); a single pod-side
+// extra file then makes every later listing verification fail forever.
 export function podExtractScript(
   containerPath: string,
-  stdinRedirect: string
+  stdinRedirect: string,
+  cleanDestination = false
 ): string {
   const errFile = '/tmp/.hooks-tar.err'
-  const stdinPart = stdinRedirect ? ` ${stdinRedirect}` : ''
-  const tarCommand = `tar xf - --no-same-owner -C ${shlex.quote(containerPath)}${stdinPart}`
   const quotedPath = shlex.quote(containerPath)
+  const stdinPart = stdinRedirect ? ` ${stdinRedirect}` : ''
+  const tarCommand = `tar xf - --no-same-owner -C ${quotedPath}${stdinPart}`
+  const cleanCommand = cleanDestination
+    ? `if [ -d ${quotedPath} ]; then rm -rf -- ${quotedPath}/* ${quotedPath}/.[!.]* ${quotedPath}/..?* 2>/dev/null || true; fi\n`
+    : ''
   // Some minimal job images (e.g. openEuler 24.03) have no `find`; without
   // a fallback the permission fixup would fail silently under 2>/dev/null.
   const fixup =
@@ -689,6 +699,7 @@ export function podExtractScript(
     `else chmod -R u+rwX ${quotedPath} 2>/dev/null; fi; ` +
     `sync 2>/dev/null || true`
   return (
+    cleanCommand +
     // A subshell probe: a read-only rootfs fails the redirection inside
     // the subshell only, and the outer script keeps running.
     `if (true 2>${errFile}) 2>/dev/null; then\n` +
@@ -704,13 +715,25 @@ export function podExtractScript(
   )
 }
 
-export async function execCpToPod(
+const CP_TO_POD_TRANSFER_ATTEMPTS = 30
+const CP_TO_POD_SYNC_ROUNDS = 3
+const CP_TO_POD_VERIFICATION_ATTEMPTS = 3
+const CP_TO_POD_VERIFICATION_DELAY_MS = 1000
+
+export interface ExecCpToPodOptions {
+  // Remove the destination directory contents before extracting. Callers
+  // that sync a directory repeatedly into the same pod (e.g. /__w/_temp)
+  // should enable this so stale pod-side files cannot survive extraction
+  // and poison every later listing verification.
+  cleanDestination?: boolean
+}
+
+async function transferRunnerTreeToPod(
   podName: string,
   runnerPath: string,
-  containerPath: string
+  containerPath: string,
+  cleanDestination: boolean
 ): Promise<void> {
-  core.debug(`Copying ${runnerPath} to pod ${podName} at ${containerPath}`)
-
   let attempt = 0
   while (true) {
     try {
@@ -727,7 +750,8 @@ export async function execCpToPod(
             envPositiveInt(
               'HOOKS_SYNC_DIRECT_TIMEOUT_MS',
               CP_TO_POD_DIRECT_TIMEOUT_MS
-            )
+            ),
+            cleanDestination
           )
           directSucceeded = true
         } catch (directError) {
@@ -745,7 +769,11 @@ export async function execCpToPod(
         // with the direct to-pod path (podExtractScript) so the tar failure
         // classification — fatal data/IO errors vs tolerated mount-point
         // metadata failures — and the read-only-rootfs fallback stay in sync.
-        const command = ['sh', '-c', podExtractScript(containerPath, '')]
+        const command = [
+          'sh',
+          '-c',
+          podExtractScript(containerPath, '', cleanDestination)
+        ]
         const readStream = tar.pack(runnerPath)
         const errStream = new WritableStreamBuffer()
         await new Promise((resolve, reject) => {
@@ -790,11 +818,11 @@ export async function execCpToPod(
       if (directSucceeded) {
         directSyncToPodConsecutiveFailures = 0
       }
-      break
+      return
     } catch (error) {
       core.debug(`cpToPod: Attempt ${attempt + 1} failed: ${error}`)
       attempt++
-      if (attempt >= 30) {
+      if (attempt >= CP_TO_POD_TRANSFER_ATTEMPTS) {
         throw new Error(
           `cpToPod failed after ${attempt} attempts: ${JSON.stringify(error)}`
         )
@@ -802,77 +830,96 @@ export async function execCpToPod(
       await sleep(1000)
     }
   }
+}
 
-  let attempts = 15
-  const delay = 1000
+export async function execCpToPod(
+  podName: string,
+  runnerPath: string,
+  containerPath: string,
+  options: ExecCpToPodOptions = {}
+): Promise<void> {
+  core.debug(`Copying ${runnerPath} to pod ${podName} at ${containerPath}`)
+  const cleanDestination = options.cleanDestination === true
+
   let verified = false
-  for (let i = 0; i < attempts; i++) {
-    try {
-      const { hash: want, lines: wantLines } =
-        await localCalculateOutputHashSorted([
-          'sh',
-          '-c',
-          listDirAllCommand(runnerPath)
-        ])
+  let lastSummary = ''
+  for (let round = 1; round <= CP_TO_POD_SYNC_ROUNDS; round++) {
+    await transferRunnerTreeToPod(
+      podName,
+      runnerPath,
+      containerPath,
+      cleanDestination
+    )
 
-      const { hash: got, lines: gotLines } =
-        await execCalculateOutputHashSorted(podName, JOB_CONTAINER_NAME, [
-          'sh',
-          '-c',
-          listDirAllCommand(containerPath)
-        ])
+    let roundVerified = false
+    for (let i = 0; i < CP_TO_POD_VERIFICATION_ATTEMPTS; i++) {
+      try {
+        const { hash: want, lines: wantLines } =
+          await localCalculateOutputHashSorted([
+            'sh',
+            '-c',
+            listDirAllCommand(runnerPath)
+          ])
 
-      if (got !== want) {
+        const { hash: got, lines: gotLines } =
+          await execCalculateOutputHashSorted(podName, JOB_CONTAINER_NAME, [
+            'sh',
+            '-c',
+            listDirAllCommand(containerPath)
+          ])
+
+        if (got !== want) {
+          const diff = analyzeListingMismatch(
+            wantLines,
+            gotLines,
+            'runner',
+            'pod'
+          )
+          lastSummary = diff.summary
+          core.debug(
+            `[cpToPod hash mismatch attempt ${i + 1}/${CP_TO_POD_VERIFICATION_ATTEMPTS}] round=${round}/${CP_TO_POD_SYNC_ROUNDS} want='${want}' got='${got}'`
+          )
+          core.debug(
+            `[cpToPod] runner file count=${wantLines.length} pod file count=${gotLines.length}`
+          )
+          core.debug(
+            `[cpToPod] only in runner: ${JSON.stringify(diff.onlyInWant)}`
+          )
+          core.debug(
+            `[cpToPod] only in pod:    ${JSON.stringify(diff.onlyInGot)}`
+          )
+          core.debug(
+            `[cpToPod] size mismatch:  ${JSON.stringify(diff.sizeDiff)}`
+          )
+          // The runner snapshot is fixed, so re-listing the same pod copy
+          // cannot converge. Retry with a fresh transfer instead.
+          break
+        }
+        roundVerified = true
+        verified = true
+        break
+      } catch (error) {
+        lastSummary = `pod-side listing failed: ${errorText(error)}`
         core.debug(
-          `[cpToPod hash mismatch attempt ${i + 1}/${attempts}] want='${want}' got='${got}'`
+          `[cpToPod] verification attempt ${i + 1}/${CP_TO_POD_VERIFICATION_ATTEMPTS} failed: ${errorText(error)}`
         )
-        core.debug(
-          `[cpToPod] runner file count=${wantLines.length} pod file count=${gotLines.length}`
-        )
-        const wantMap = new Map(
-          wantLines.map(l => [l.replace(/^\d+ /, ''), l.split(' ')[0]])
-        )
-        const gotMap = new Map(
-          gotLines.map(l => [l.replace(/^\d+ /, ''), l.split(' ')[0]])
-        )
-        const onlyInWant = wantLines.filter(
-          l => !gotMap.has(l.replace(/^\d+ /, ''))
-        )
-        const onlyInGot = gotLines.filter(
-          l => !wantMap.has(l.replace(/^\d+ /, ''))
-        )
-        const sizeDiff = wantLines
-          .filter(l => {
-            const name = l.replace(/^\d+ /, '')
-            return gotMap.has(name) && gotMap.get(name) !== wantMap.get(name)
-          })
-          .map(l => {
-            const name = l.replace(/^\d+ /, '')
-            return `${name}: runner=${wantMap.get(name)} pod=${gotMap.get(name)}`
-          })
-        core.debug(`[cpToPod] only in runner: ${JSON.stringify(onlyInWant)}`)
-        core.debug(`[cpToPod] only in pod:    ${JSON.stringify(onlyInGot)}`)
-        core.debug(`[cpToPod] size mismatch:  ${JSON.stringify(sizeDiff)}`)
-        await sleep(delay)
-        continue
+        if (i + 1 < CP_TO_POD_VERIFICATION_ATTEMPTS) {
+          await sleep(CP_TO_POD_VERIFICATION_DELAY_MS)
+        }
       }
-
-      verified = true
-      break
-    } catch (error) {
-      core.debug(`Attempt ${i + 1} failed: ${error}`)
-      await sleep(delay)
     }
+
+    if (roundVerified) {
+      break
+    }
+    core.warning(
+      `execCpToPod: listing verification did not converge for ${containerPath} on transfer round ${round}/${CP_TO_POD_SYNC_ROUNDS}: ${lastSummary}; retrying transfer`
+    )
   }
 
   if (!verified) {
-    // The transfer itself reported success, but the listing never converged:
-    // the pod-side copy is missing files, has extra files, or is torn, and
-    // nothing re-transfers it. Publishing that would silently produce a
-    // broken workspace downstream, so fail the step instead of the previous
-    // silent pass-through.
     throw new Error(
-      `execCpToPod: listing verification did not converge for ${containerPath} after ${attempts} attempts; the pod-side copy is incomplete or torn`
+      `execCpToPod: listing verification did not converge for ${containerPath} after ${CP_TO_POD_SYNC_ROUNDS} transfer round(s); ${lastSummary}`
     )
   }
 }
@@ -897,6 +944,8 @@ const CP_FROM_POD_BACKOFF_MAX_MS = 30 * 1000
 const CP_FROM_POD_ATTEMPT_TIMEOUT_MS = 15 * 60 * 1000
 const CP_FROM_POD_DEADLINE_MS = 2 * 60 * 60 * 1000
 const CP_FROM_POD_SLOW_WARN_MS = 60 * 1000
+const CP_FROM_POD_VERIFY_ATTEMPTS = 3
+const CP_FROM_POD_VERIFY_DELAY_MS = 1000
 const CP_FROM_POD_TRUNCATION_PATTERN =
   /unexpected end of (data|file)|premature close|unexpected eof|truncated|socket hang up|ECONNRESET|aborted/i
 
@@ -1035,6 +1084,63 @@ function filterExcludedListing(lines: string[], matchers: RegExp[]): string[] {
     return lines
   }
   return lines.filter(line => !isExcludedSyncPath(listingName(line), matchers))
+}
+
+interface ListingMismatch {
+  summary: string
+  onlyInWant: string[]
+  onlyInGot: string[]
+  sizeDiff: string[]
+}
+
+// Produces a compact, bounded description of how two directory listings
+// differ. Used in debug logs and in warning/error messages so a future
+// verification failure names the offending files without dumping an entire
+// /__w/_temp tree into the job log.
+function analyzeListingMismatch(
+  wantLines: string[],
+  gotLines: string[],
+  wantLabel: string,
+  gotLabel: string
+): ListingMismatch {
+  const wantMap = new Map(
+    wantLines.map(l => [l.replace(/^\d+ /, ''), l.split(' ')[0]])
+  )
+  const gotMap = new Map(
+    gotLines.map(l => [l.replace(/^\d+ /, ''), l.split(' ')[0]])
+  )
+  const onlyInWant = wantLines.filter(l => !gotMap.has(l.replace(/^\d+ /, '')))
+  const onlyInGot = gotLines.filter(l => !wantMap.has(l.replace(/^\d+ /, '')))
+  const sizeDiff = wantLines
+    .filter(l => {
+      const name = l.replace(/^\d+ /, '')
+      return gotMap.has(name) && gotMap.get(name) !== wantMap.get(name)
+    })
+    .map(l => {
+      const name = l.replace(/^\d+ /, '')
+      return `${name}: ${wantLabel}=${wantMap.get(name)} ${gotLabel}=${gotMap.get(name)}`
+    })
+
+  const sample = (items: string[]): string[] => items.slice(0, 5)
+  const parts = [
+    `${wantLabel} files=${wantLines.length}, ${gotLabel} files=${gotLines.length}`
+  ]
+  if (onlyInWant.length) {
+    parts.push(
+      `only in ${wantLabel} (${onlyInWant.length}): ${JSON.stringify(sample(onlyInWant))}`
+    )
+  }
+  if (onlyInGot.length) {
+    parts.push(
+      `only in ${gotLabel} (${onlyInGot.length}): ${JSON.stringify(sample(onlyInGot))}`
+    )
+  }
+  if (sizeDiff.length) {
+    parts.push(
+      `size mismatch (${sizeDiff.length}): ${JSON.stringify(sample(sizeDiff))}`
+    )
+  }
+  return { summary: parts.join('; '), onlyInWant, onlyInGot, sizeDiff }
 }
 
 // `stat -c '%Y %s %n'` prints "<mtime> <size> <name>" for every file below dir.
@@ -1678,7 +1784,8 @@ async function transferTarToPodDirectOnce(
   podName: string,
   runnerPath: string,
   containerPath: string,
-  timeoutMs: number
+  timeoutMs: number,
+  cleanDestination: boolean
 ): Promise<void> {
   const listenAddress = await getSyncListenAddress()
   const transferToken = randomBytes(16).toString('hex')
@@ -1856,7 +1963,7 @@ async function transferTarToPodDirectOnce(
         // part is shared with the exec fallback path (podExtractScript) so
         // the fatal-vs-tolerated stderr classification and the read-only
         // rootfs fallback cannot drift apart.
-        podExtractScript(containerPath, '<&3')
+        podExtractScript(containerPath, '<&3', cleanDestination)
 
       const errStream = new WritableStreamBuffer()
       new k8s.Exec(kc)
@@ -2028,6 +2135,81 @@ async function transferTarFromPodOnce(
   })
 }
 
+interface PodListingVerification {
+  ok: boolean
+  summary: string
+}
+
+// Compares a freshly extracted staging snapshot with the pod directory. A
+// mismatch means the snapshot is torn (pod changed while tar streamed it);
+// re-listing the same staging copy can never converge, so return immediately
+// and let the caller retry the whole transfer. Only transient listing exec
+// failures are retried here.
+async function verifyPodSnapshot(
+  podName: string,
+  containerPath: string,
+  stagingPath: string,
+  settings: CpFromPodSettings
+): Promise<PodListingVerification> {
+  let lastSummary = ''
+  for (let i = 0; i < CP_FROM_POD_VERIFY_ATTEMPTS; i++) {
+    try {
+      const { lines: wantLines } = await execCalculateOutputHashSorted(
+        podName,
+        JOB_CONTAINER_NAME,
+        ['sh', '-c', listDirAllCommand(containerPath)]
+      )
+
+      const gotLines = localSyncListing(stagingPath)
+      const filteredWant = filterExcludedListing(
+        wantLines,
+        settings.excludeMatchers
+      )
+      const filteredGot = filterExcludedListing(
+        gotLines,
+        settings.excludeMatchers
+      )
+      const want = hashSortedListing(filteredWant)
+      const got = hashSortedListing(filteredGot)
+
+      if (got !== want) {
+        const diff = analyzeListingMismatch(
+          filteredWant,
+          filteredGot,
+          'pod',
+          'staging'
+        )
+        core.debug(
+          `[cpFromPod hash mismatch attempt ${i + 1}/${CP_FROM_POD_VERIFY_ATTEMPTS}] want='${want}' got='${got}'`
+        )
+        core.debug(
+          `[cpFromPod] pod file count=${filteredWant.length} staging file count=${filteredGot.length}`
+        )
+        core.debug(
+          `[cpFromPod] only in pod:    ${JSON.stringify(diff.onlyInWant)}`
+        )
+        core.debug(
+          `[cpFromPod] only in staging: ${JSON.stringify(diff.onlyInGot)}`
+        )
+        core.debug(
+          `[cpFromPod] size mismatch:  ${JSON.stringify(diff.sizeDiff)}`
+        )
+        return { ok: false, summary: diff.summary }
+      }
+      return { ok: true, summary: '' }
+    } catch (error) {
+      lastSummary = `pod-side listing failed: ${errorText(error)}`
+      core.debug(
+        `Verification attempt ${i + 1}/${CP_FROM_POD_VERIFY_ATTEMPTS} failed: ${errorText(error)}`
+      )
+      if (i + 1 < CP_FROM_POD_VERIFY_ATTEMPTS) {
+        await sleep(CP_FROM_POD_VERIFY_DELAY_MS)
+      }
+    }
+  }
+  return { ok: false, summary: lastSummary }
+}
+
 export async function execCpFromPod(
   podName: string,
   containerPath: string,
@@ -2083,7 +2265,9 @@ export async function execCpFromPod(
   let attemptsMade = 0
   let lastBytes = 0
   let totalBytes = 0
-  let extracted = false
+  let verified = false
+  let lastVerificationSummary = ''
+  let lastFailureKind: 'transfer' | 'verification' = 'transfer'
 
   for (let attempt = 1; attempt <= settings.maxAttempts; attempt++) {
     const remainingMs = settings.deadlineMs - (Date.now() - startedAt)
@@ -2101,6 +2285,7 @@ export async function execCpFromPod(
     removeSyncDirectory(stagingRoot)
     fs.mkdirSync(stagingRoot, { recursive: true })
     const attemptStartedAt = Date.now()
+    let attemptFailed = false
 
     try {
       let directSucceeded = false
@@ -2154,16 +2339,42 @@ export async function execCpFromPod(
         directSyncFromPodConsecutiveFailures = 0
       }
       totalBytes += progress.bytes
+      lastBytes = progress.bytes
       const elapsed = Date.now() - attemptStartedAt
       core.debug(
-        `[cpFromPod] attempt ${attempt}/${settings.maxAttempts} succeeded: ${progress.bytes} bytes in ${elapsed}ms (${formatTransferRate(progress.bytes, elapsed)} MiB/s)`
+        `[cpFromPod] attempt ${attempt}/${settings.maxAttempts} transferred: ${progress.bytes} bytes in ${elapsed}ms (${formatTransferRate(progress.bytes, elapsed)} MiB/s)`
       )
-      extracted = true
-      break
+
+      const verification = await verifyPodSnapshot(
+        podName,
+        containerPath,
+        stagingPath,
+        settings
+      )
+      if (!verification.ok) {
+        // A torn snapshot must not be published: the next step's cpToPod
+        // would either propagate the corruption or leave stale pod files
+        // behind. Drop staging and re-transfer from the pod instead.
+        lastFailureKind = 'verification'
+        lastVerificationSummary = verification.summary
+        lastError = new Error(
+          `hash verification did not converge: ${verification.summary}`
+        )
+        attemptFailed = true
+        removeSyncDirectory(stagingRoot)
+        core.warning(
+          `execCpFromPod: hash verification did not converge for ${containerPath} on attempt ${attempt}/${settings.maxAttempts}: ${verification.summary}; retrying transfer`
+        )
+      } else {
+        verified = true
+        break
+      }
     } catch (error) {
+      lastFailureKind = 'transfer'
       lastError = error
       lastBytes = progress.bytes
       totalBytes += progress.bytes
+      attemptFailed = true
       const elapsed = Date.now() - attemptStartedAt
       removeSyncDirectory(stagingRoot)
       const classification = isTruncatedStreamError(error)
@@ -2172,7 +2383,9 @@ export async function execCpFromPod(
       core.debug(
         `[cpFromPod] attempt ${attempt}/${settings.maxAttempts} failed (${classification}) after ${elapsed}ms: ${lastBytes} bytes received (${formatTransferRate(lastBytes, elapsed)} MiB/s): ${errorText(error)}`
       )
+    }
 
+    if (attemptFailed) {
       if (attempt >= settings.maxAttempts) {
         break
       }
@@ -2187,86 +2400,15 @@ export async function execCpFromPod(
     }
   }
 
-  if (!extracted) {
+  if (!verified) {
+    removeSyncDirectory(stagingRoot)
+    if (lastFailureKind === 'verification' && lastVerificationSummary) {
+      throw new Error(
+        `execCpFromPod: hash verification did not converge for ${containerPath} after ${attemptsMade} attempt(s); last mismatch: ${lastVerificationSummary}; the runner-side copy was left untouched`
+      )
+    }
     throw new Error(
       `execCpFromPod: incomplete transfer of ${containerPath} from pod ${podName} after ${attemptsMade} attempt(s), ${lastBytes} bytes received in the last attempt (${lastError ? errorText(lastError) : 'overall deadline exceeded'}); the runner-side copy was left untouched`
-    )
-  }
-
-  let verified = false
-  const verificationAttempts = 15
-  const verificationDelay = 1000
-  for (let i = 0; i < verificationAttempts; i++) {
-    try {
-      const { lines: wantLines } = await execCalculateOutputHashSorted(
-        podName,
-        JOB_CONTAINER_NAME,
-        ['sh', '-c', listDirAllCommand(containerPath)]
-      )
-
-      const gotLines = localSyncListing(stagingPath)
-      const filteredWant = filterExcludedListing(
-        wantLines,
-        settings.excludeMatchers
-      )
-      const filteredGot = filterExcludedListing(
-        gotLines,
-        settings.excludeMatchers
-      )
-      const want = hashSortedListing(filteredWant)
-      const got = hashSortedListing(filteredGot)
-
-      if (got !== want) {
-        core.debug(
-          `[cpFromPod hash mismatch attempt ${i + 1}/${verificationAttempts}] want='${want}' got='${got}'`
-        )
-        core.debug(
-          `[cpFromPod] pod file count=${filteredWant.length} staging file count=${filteredGot.length}`
-        )
-        const wantMap = new Map(
-          filteredWant.map(l => [l.replace(/^\d+ /, ''), l.split(' ')[0]])
-        )
-        const gotMap = new Map(
-          filteredGot.map(l => [l.replace(/^\d+ /, ''), l.split(' ')[0]])
-        )
-        const onlyInWant = filteredWant.filter(
-          l => !gotMap.has(l.replace(/^\d+ /, ''))
-        )
-        const onlyInGot = filteredGot.filter(
-          l => !wantMap.has(l.replace(/^\d+ /, ''))
-        )
-        const sizeDiff = filteredWant
-          .filter(l => {
-            const name = l.replace(/^\d+ /, '')
-            return gotMap.has(name) && gotMap.get(name) !== wantMap.get(name)
-          })
-          .map(l => {
-            const name = l.replace(/^\d+ /, '')
-            return `${name}: pod=${wantMap.get(name)} staging=${gotMap.get(name)}`
-          })
-        core.debug(`[cpFromPod] only in pod:    ${JSON.stringify(onlyInWant)}`)
-        core.debug(`[cpFromPod] only in staging: ${JSON.stringify(onlyInGot)}`)
-        core.debug(`[cpFromPod] size mismatch:  ${JSON.stringify(sizeDiff)}`)
-        await sleep(verificationDelay)
-        continue
-      }
-
-      verified = true
-      break
-    } catch (error) {
-      core.debug(`Verification attempt ${i + 1} failed: ${errorText(error)}`)
-      await sleep(verificationDelay)
-    }
-  }
-
-  if (!verified) {
-    // The pod content may have changed while it was being read (torn
-    // snapshot). The staged directory was nevertheless extracted completely,
-    // so it is safe to publish it. Keep the eventual-consistency semantics of
-    // the previous implementation: publish the latest complete copy and leave
-    // a warning instead of silently keeping the old snapshot forever.
-    core.warning(
-      `execCpFromPod: hash verification did not converge for ${containerPath}; publishing the latest completely extracted copy`
     )
   }
 
