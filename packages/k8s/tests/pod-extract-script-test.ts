@@ -68,4 +68,20 @@ describe('podExtractScript', () => {
     expect(viaStdin).toContain(' -C /__w 2>/tmp/.hooks-tar.err')
     expect(viaStdin).not.toContain('<&3')
   })
+
+  it('clears stale destination entries before extraction when requested', () => {
+    const clean = podExtractScript('/__w/_temp', '', true)
+    expect(clean).toContain(
+      'rm -rf -- /__w/_temp/* /__w/_temp/.[!.]* /__w/_temp/..?*'
+    )
+    // Cleaning must happen before tar extracts the new archive.
+    expect(clean.indexOf('rm -rf')).toBeLessThan(clean.indexOf('tar xf -'))
+
+    const direct = podExtractScript('/__w/_temp', '<&3', true)
+    expect(direct).toContain('rm -rf -- /__w/_temp/*')
+    expect(direct).toContain(' -C /__w/_temp <&3')
+
+    const defaultScript = podExtractScript('/__w/_temp', '')
+    expect(defaultScript).not.toContain('rm -rf')
+  })
 })

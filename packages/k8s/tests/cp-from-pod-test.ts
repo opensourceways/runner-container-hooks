@@ -99,9 +99,12 @@ describe('execCpFromPod', () => {
       truncateTransfers?: number
       probeConnections?: number
       failDirect?: boolean
+      mutateAfterFirstArchive?: () => void
+      phantomListingFile?: string
     } = {}
   ): void {
     let truncationsLeft = behavior.truncateTransfers ?? 0
+    let mutated = false
     execSpy.mockImplementation(
       async (
         _ns: unknown,
@@ -116,6 +119,10 @@ describe('execCpFromPod', () => {
       ) => {
         if (command[0] === 'tar') {
           const archive = await packToBuffer(podSideDir)
+          if (!mutated && behavior.mutateAfterFirstArchive) {
+            mutated = true
+            behavior.mutateAfterFirstArchive()
+          }
           if (truncationsLeft > 0) {
             truncationsLeft--
             stdout.write(
@@ -169,12 +176,15 @@ describe('execCpFromPod', () => {
           }
         }
         const script = command[2]
-        stdout.write(
-          listingFor(
-            path.join(podSideDir, '_temp'),
-            script.includes("stat -c '%Y")
+        const withMtime = script.includes("stat -c '%Y")
+        const lines = listingFor(path.join(podSideDir, '_temp'), withMtime)
+        if (behavior.phantomListingFile && !withMtime) {
+          stdout.write(
+            `${lines}${Buffer.byteLength(behavior.phantomListingFile)} ./${behavior.phantomListingFile}\n`
           )
-        )
+        } else {
+          stdout.write(lines)
+        }
         callback({ status: 'Success' })
         return Promise.resolve()
       }
@@ -413,5 +423,58 @@ describe('execCpFromPod', () => {
     expect(fs.existsSync(path.join(target, 'new.txt'))).toBe(false)
     // The trash copy was renamed back, not left behind for the next sync.
     expect(fs.existsSync(path.join(workDir, '._temp.trash'))).toBe(false)
+  }, 15000)
+
+  it('retries the transfer when the pod changes during the first snapshot', async () => {
+    const podTemp = path.join(podSideDir, '_temp')
+    fs.mkdirSync(podTemp, { recursive: true })
+    fs.writeFileSync(path.join(podTemp, 'old.txt'), 'old')
+    process.env['HOOKS_SYNC_BACKOFF_BASE_MS'] = '1'
+
+    mockPodSide({
+      mutateAfterFirstArchive: () => {
+        fs.writeFileSync(path.join(podTemp, 'late.txt'), 'late')
+      }
+    })
+
+    await execCpFromPod('test-pod', CONTAINER_TEMP, workDir)
+
+    expect(
+      fs.readFileSync(path.join(workDir, '_temp', 'old.txt'), 'utf8')
+    ).toBe('old')
+    expect(
+      fs.readFileSync(path.join(workDir, '_temp', 'late.txt'), 'utf8')
+    ).toBe('late')
+    expect(fs.readdirSync(workDir).sort()).toEqual(['_temp'])
+    const tarCalls = execSpy.mock.calls.filter(
+      call => (call[3] as string[])[0] === 'tar'
+    )
+    expect(tarCalls.length).toBe(2)
+  }, 15000)
+
+  it('rejects without publishing when verification never converges', async () => {
+    process.env['HOOKS_SYNC_MAX_ATTEMPTS'] = '2'
+    process.env['HOOKS_SYNC_BACKOFF_BASE_MS'] = '1'
+    const podTemp = path.join(podSideDir, '_temp')
+    fs.mkdirSync(podTemp, { recursive: true })
+    fs.writeFileSync(path.join(podTemp, 'new.txt'), 'new')
+
+    const target = path.join(workDir, '_temp')
+    fs.mkdirSync(target, { recursive: true })
+    fs.writeFileSync(path.join(target, 'old.txt'), 'old snapshot')
+
+    mockPodSide({ phantomListingFile: 'ghost.txt' })
+
+    await expect(
+      execCpFromPod('test-pod', CONTAINER_TEMP, workDir)
+    ).rejects.toThrow(/hash verification did not converge/)
+
+    // The previous snapshot must survive and no partial staging may remain.
+    expect(fs.readFileSync(path.join(target, 'old.txt'), 'utf8')).toBe(
+      'old snapshot'
+    )
+    expect(fs.existsSync(path.join(target, 'new.txt'))).toBe(false)
+    expect(fs.readdirSync(workDir).sort()).toEqual(['_temp'])
+    expect(fs.existsSync(path.join(workDir, '._temp.incoming'))).toBe(false)
   }, 15000)
 })

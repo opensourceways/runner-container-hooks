@@ -1,4 +1,5 @@
 import * as k8s from '@kubernetes/client-node'
+import { spawnSync } from 'child_process'
 import * as fs from 'fs'
 import * as net from 'net'
 import * as os from 'os'
@@ -33,6 +34,15 @@ function listingFor(dir: string): string {
   }
   visit('')
   return lines.length > 0 ? `${lines.join('\n')}\n` : ''
+}
+
+async function collectStream(input: NodeJS.ReadableStream): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = []
+    input.on('data', chunk => chunks.push(Buffer.from(chunk)))
+    input.on('end', () => resolve(Buffer.concat(chunks)))
+    input.on('error', reject)
+  })
 }
 
 describe('execCpToPod', () => {
@@ -168,9 +178,14 @@ describe('execCpToPod', () => {
   // extraction, e.g. the data/IO errors the blocklist marks as fatal) for
   // the given number of initial attempts, then really extracts.
   function mockExecPodSide(
-    behavior: { failPushStatuses?: number; neverExtract?: boolean } = {}
+    behavior: {
+      failPushStatuses?: number
+      neverExtract?: boolean
+      phantomListingCalls?: number
+    } = {}
   ): void {
     let pushFailuresLeft = behavior.failPushStatuses ?? 0
+    let phantomLeft = behavior.phantomListingCalls ?? 0
     execSpy.mockImplementation(
       async (
         _ns: unknown,
@@ -206,7 +221,12 @@ describe('execCpToPod', () => {
         }
         // Hash-verification listing command. Answer from the runner fixture
         // unless the pod side is deliberately broken.
-        stdout.write(behavior.neverExtract ? '' : listingFor(runnerDir))
+        let listing = behavior.neverExtract ? '' : listingFor(runnerDir)
+        if (phantomLeft > 0) {
+          phantomLeft--
+          listing += '777 ./ghost.txt\n'
+        }
+        stdout.write(listing)
         callback({ status: 'Success' })
         return Promise.resolve()
       }
@@ -243,4 +263,66 @@ describe('execCpToPod', () => {
       execCpToPod('test-pod', runnerDir, CONTAINER_PATH)
     ).rejects.toThrow(/did not converge/)
   }, 45000)
+
+  it('retries the transfer when a listing mismatch never converges on one snapshot', async () => {
+    fs.writeFileSync(path.join(runnerDir, 'content.txt'), 'real content')
+
+    // First verification reports a phantom extra file; the mismatch must
+    // trigger a fresh transfer (round 2) instead of re-listing a fixed pod
+    // state forever.
+    mockExecPodSide({ phantomListingCalls: 1 })
+
+    await execCpToPod('test-pod', runnerDir, CONTAINER_PATH)
+
+    const pushCalls = execSpy.mock.calls.filter(
+      call =>
+        (call[3] as string[])[0] === 'sh' &&
+        String((call[3] as string[])[2]).includes('tar xf -')
+    )
+    expect(pushCalls.length).toBe(2)
+  }, 15000)
+
+  it('cleans stale destination entries before extracting when requested', async () => {
+    fs.writeFileSync(path.join(runnerDir, 'new.txt'), 'new')
+    fs.writeFileSync(path.join(podSideDir, 'stale.txt'), 'stale')
+    fs.mkdirSync(path.join(podSideDir, '.hidden'), { recursive: true })
+    fs.writeFileSync(path.join(podSideDir, '.hidden', 'old.txt'), 'old')
+
+    execSpy.mockImplementation(
+      async (
+        _ns: unknown,
+        _pod: unknown,
+        _container: unknown,
+        command: string[],
+        stdout: NodeJS.WritableStream,
+        _stderr: unknown,
+        stdin: NodeJS.ReadableStream | null,
+        _tty: boolean,
+        callback: (resp: { status: string }) => void
+      ) => {
+        if (command[0] === 'sh' && String(command[2]).includes('tar xf -')) {
+          const archive = await collectStream(stdin!)
+          const result = spawnSync('sh', ['-c', String(command[2])], {
+            input: archive
+          })
+          expect(result.status).toBe(0)
+          callback({ status: 'Success' })
+          return Promise.resolve()
+        }
+        stdout.write(listingFor(podSideDir))
+        callback({ status: 'Success' })
+        return Promise.resolve()
+      }
+    )
+
+    await execCpToPod('test-pod', runnerDir, podSideDir, {
+      cleanDestination: true
+    })
+
+    expect(fs.existsSync(path.join(podSideDir, 'stale.txt'))).toBe(false)
+    expect(fs.existsSync(path.join(podSideDir, '.hidden'))).toBe(false)
+    expect(fs.readFileSync(path.join(podSideDir, 'new.txt'), 'utf8')).toBe(
+      'new'
+    )
+  }, 15000)
 })

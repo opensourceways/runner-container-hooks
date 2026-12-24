@@ -55,7 +55,12 @@ export async function runScriptStep(
   const workdir = dirname(process.env.RUNNER_WORKSPACE as string)
   const containerTemp = '/__w/_temp'
   const runnerTemp = `${workdir}/_temp`
-  await execCpToPod(state.jobPod, runnerTemp, containerTemp)
+  // /__w/_temp is synced back and forth around every step. Clean the pod
+  // copy before extracting so files deleted or never present on the runner
+  // side cannot linger in the pod and break every later listing check.
+  await execCpToPod(state.jobPod, runnerTemp, containerTemp, {
+    cleanDestination: true
+  })
 
   // Copy GitHub directories from temp to /github
   const setupCommands = [
