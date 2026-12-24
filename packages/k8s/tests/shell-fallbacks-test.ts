@@ -12,9 +12,8 @@ function commandPath(name: string): string {
   }).trim()
 }
 
-// Builds a PATH directory that resolves only the given external commands so
-// the generated shell snippets can be exercised without `find`. Commands that
-// the shell implements as builtins (cd, [, command, ...) need no symlink.
+// Builds a PATH dir with only the given external commands, so snippets run
+// without `find`. Shell builtins (cd, [, command, ...) need no symlink.
 function binDirWithoutFind(commands: string[]): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hooks-bin-'))
   for (const command of commands) {
@@ -140,7 +139,7 @@ describe('podExtractScript without find', () => {
     try {
       const sourceFile = path.join(sourceDir, 'file.txt')
       fs.writeFileSync(sourceFile, 'content')
-      fs.chmodSync(sourceFile, 0o000)
+      fs.chmodSync(sourceFile, 0o444)
       const archive = await packToBuffer(sourceDir)
 
       const script = podExtractScript(destDir, '')
