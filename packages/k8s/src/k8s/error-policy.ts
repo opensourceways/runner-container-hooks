@@ -1,9 +1,9 @@
 export type FailureAction = 'fail' | 'wait' | 'ignore'
 
-export interface FailureRule {
-  action: FailureAction
-  graceSeconds?: number
-}
+export type FailureRule =
+  | { action: 'fail' }
+  | { action: 'wait'; graceSeconds: number }
+  | { action: 'ignore' }
 
 export interface ErrorPolicy {
   prepareJobTimeoutSeconds: number

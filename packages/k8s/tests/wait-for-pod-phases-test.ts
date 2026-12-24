@@ -67,6 +67,7 @@ function buildEvent(
     type?: string
     count?: number
     fieldPath?: string
+    firstTimestamp?: Date
     lastTimestamp?: Date
   } = {}
 ): k8s.CoreV1Event {
@@ -76,6 +77,7 @@ function buildEvent(
     message,
     count: opts.count,
     involvedObject: { fieldPath: opts.fieldPath } as k8s.V1ObjectReference,
+    firstTimestamp: opts.firstTimestamp,
     lastTimestamp: opts.lastTimestamp ?? new Date('2026-01-01T00:00:00Z')
   } as k8s.CoreV1Event
 }
@@ -387,7 +389,11 @@ describe('getPodEventErrors', () => {
         buildEvent(
           'FailedMount',
           'Unable to attach or mount volume "bad-hostpath": mount path "/this/path/does/not/exist" does not exist',
-          { count: 3 }
+          {
+            count: 3,
+            firstTimestamp: new Date('2026-01-01T00:00:00Z'),
+            lastTimestamp: new Date('2026-01-01T00:05:01Z')
+          }
         )
       ])
     )
@@ -405,17 +411,40 @@ describe('getPodEventErrors', () => {
 
   it('does not fail on a fresh FailedMount event within the grace period', async () => {
     eventSpy.mockResolvedValue(
-      eventResult([buildEvent('FailedMount', 'transient mount failure')])
+      eventResult([
+        buildEvent('FailedMount', 'transient mount failure', {
+          firstTimestamp: new Date(1000),
+          lastTimestamp: new Date(1500)
+        })
+      ])
     )
     const firstSeen = new Map<string, number>()
     expect(
       await getPodEventErrors('my-pod', {
         firstSeen,
         getGraceMs: () => 300000,
-        now: 1000
+        now: 2000
       })
     ).toEqual([])
-    expect(firstSeen.get('FailedMount')).toBe(1000)
+    expect(firstSeen.size).toBe(0)
+  })
+
+  it('ignores a stale FailedMount event left behind after recovery', async () => {
+    eventSpy.mockResolvedValue(
+      eventResult([
+        buildEvent('FailedMount', 'transient mount failure', {
+          firstTimestamp: new Date('2026-01-01T00:00:00Z'),
+          lastTimestamp: new Date('2026-01-01T00:00:30Z')
+        })
+      ])
+    )
+    expect(
+      await getPodEventErrors('my-pod', {
+        firstSeen: new Map(),
+        getGraceMs: () => 300000,
+        now: Date.parse('2026-01-01T00:05:01Z')
+      })
+    ).toEqual([])
   })
 
   it('never fast-fails on FailedScheduling, whatever the message says', async () => {
@@ -455,8 +484,14 @@ describe('getPodEventErrors', () => {
   it('detects FailedBinding and FailedMount after grace with hints', async () => {
     eventSpy.mockResolvedValue(
       eventResult([
-        buildEvent('FailedBinding', 'no persistent volumes available'),
-        buildEvent('FailedMount', 'volume not found')
+        buildEvent('FailedBinding', 'no persistent volumes available', {
+          firstTimestamp: new Date('2026-01-01T00:00:00Z'),
+          lastTimestamp: new Date('2026-01-01T00:00:02Z')
+        }),
+        buildEvent('FailedMount', 'volume not found', {
+          firstTimestamp: new Date('2026-01-01T00:00:00Z'),
+          lastTimestamp: new Date('2026-01-01T00:00:02Z')
+        })
       ])
     )
     const errors = await getPodEventErrors('my-pod', {
@@ -477,7 +512,10 @@ describe('getPodEventErrors', () => {
   it('does not fail on FailedBinding within the grace period', async () => {
     eventSpy.mockResolvedValue(
       eventResult([
-        buildEvent('FailedBinding', 'no persistent volumes available')
+        buildEvent('FailedBinding', 'no persistent volumes available', {
+          firstTimestamp: new Date('2026-01-01T00:00:00Z'),
+          lastTimestamp: new Date('2026-01-01T00:00:01Z')
+        })
       ])
     )
     const firstSeen = new Map<string, number>()
@@ -488,7 +526,7 @@ describe('getPodEventErrors', () => {
         now: 5000
       })
     ).toEqual([])
-    expect(firstSeen.get('FailedBinding')).toBe(5000)
+    expect(firstSeen.size).toBe(0)
   })
 
   it('ignores Normal-type events even if the reason matches', async () => {
@@ -503,8 +541,16 @@ describe('getPodEventErrors', () => {
   it('deduplicates events that share the same reason', async () => {
     eventSpy.mockResolvedValue(
       eventResult([
-        buildEvent('FailedMount', 'first attempt', { count: 1 }),
-        buildEvent('FailedMount', 'second attempt', { count: 5 })
+        buildEvent('FailedMount', 'first attempt', {
+          count: 1,
+          firstTimestamp: new Date('2026-01-01T00:00:00Z'),
+          lastTimestamp: new Date('2026-01-01T00:00:02Z')
+        }),
+        buildEvent('FailedMount', 'second attempt', {
+          count: 5,
+          firstTimestamp: new Date('2026-01-01T00:00:01Z'),
+          lastTimestamp: new Date('2026-01-01T00:00:03Z')
+        })
       ])
     )
     const errors = await getPodEventErrors('my-pod', {
@@ -1154,12 +1200,16 @@ describe('waitForPodPhases', () => {
         })
       )
     })
-    eventSpy.mockResolvedValue(
+    eventSpy.mockImplementation(() =>
       eventResult([
         buildEvent(
           'FailedMount',
           'mount path "/this/path/does/not/exist" does not exist',
-          { count: 4 }
+          {
+            count: 4,
+            firstTimestamp: new Date(base),
+            lastTimestamp: new Date(nowMs)
+          }
         )
       ])
     )
@@ -1173,6 +1223,42 @@ describe('waitForPodPhases', () => {
     ).rejects.toThrow(
       /has unrecoverable errors:[\s\S]*event: FailedMount \(x4\) \(persisted for over 5s\)/
     )
+  })
+
+  it('keeps polling when a stale FailedMount event remains after recovery', async () => {
+    process.env['ACTIONS_RUNNER_K8S_EVENT_GRACE_SECONDS'] = '5'
+    const base = Date.UTC(2026, 0, 1, 0, 0, 0)
+    let nowMs = base
+    jest.spyOn(Date, 'now').mockImplementation(() => nowMs)
+    let reads = 0
+    readSpy.mockImplementation(() => {
+      reads++
+      nowMs += 6000
+      return podResult(
+        reads < 3
+          ? buildPod(PodPhase.PENDING, {
+              containerStatuses: [waitingContainer('job', 'ContainerCreating')]
+            })
+          : buildPod(PodPhase.RUNNING)
+      )
+    })
+    eventSpy.mockResolvedValue(
+      eventResult([
+        buildEvent('FailedMount', 'transient mount failure', {
+          count: 2,
+          firstTimestamp: new Date(base),
+          lastTimestamp: new Date(base + 1000)
+        })
+      ])
+    )
+
+    await expect(
+      waitForPodPhases(
+        'my-pod',
+        new Set([PodPhase.RUNNING]),
+        new Set([PodPhase.PENDING])
+      )
+    ).resolves.toBeUndefined()
   })
 
   it('keeps polling on FailedScheduling (incident message and permanent-looking ones)', async () => {
@@ -1246,6 +1332,23 @@ describe('waitForPodPhases', () => {
         new Set([PodPhase.PENDING])
       )
     ).rejects.toThrow('Pod my-pod is unhealthy (phase: Failed)')
+  })
+
+  it('reports FailedMount hints when the pod is already in a terminal phase', async () => {
+    readSpy.mockResolvedValue(podResult(buildPod(PodPhase.FAILED)))
+    eventSpy.mockResolvedValue(
+      eventResult([buildEvent('FailedMount', 'volume not found', { count: 2 })])
+    )
+
+    await expect(
+      waitForPodPhases(
+        'my-pod',
+        new Set([PodPhase.RUNNING]),
+        new Set([PodPhase.PENDING])
+      )
+    ).rejects.toThrow(
+      /has unrecoverable errors:[\s\S]*event: FailedMount \(x2\)[\s\S]*PVC/
+    )
   })
 })
 

@@ -2459,8 +2459,8 @@ function reasonsWithAction(
   )
 }
 
-function ruleGraceMs(reason: string, rule: FailureRule | undefined): number {
-  return Math.max(0, (rule?.graceSeconds ?? 300) * 1000)
+function ruleGraceMs(rule: FailureRule | undefined): number {
+  return rule?.action === 'wait' ? Math.max(0, rule.graceSeconds) * 1000 : 0
 }
 
 export const UNRECOVERABLE_WAITING_REASONS = reasonsWithAction(
@@ -2474,7 +2474,6 @@ export const IMAGE_PULL_WAITING_REASONS = reasonsWithAction(
 export const PERMANENT_IMAGE_PULL_PATTERNS: readonly RegExp[] =
   ERROR_POLICY.imagePull.permanentMessagePatterns
 export const DEFAULT_IMAGE_PULL_GRACE_MS = ruleGraceMs(
-  'ImagePullBackOff',
   ERROR_POLICY.waitingReasons.ImagePullBackOff
 )
 
@@ -2495,10 +2494,13 @@ export function getImagePullGraceMs(): number {
 }
 
 function getWaitingGraceMs(reason: string): number {
-  if (process.env['ACTIONS_RUNNER_K8S_IMAGE_PULL_GRACE_SECONDS']) {
+  if (
+    IMAGE_PULL_WAITING_REASONS.has(reason) &&
+    process.env['ACTIONS_RUNNER_K8S_IMAGE_PULL_GRACE_SECONDS']
+  ) {
     return getImagePullGraceMs()
   }
-  return ruleGraceMs(reason, ERROR_POLICY.waitingReasons[reason])
+  return ruleGraceMs(ERROR_POLICY.waitingReasons[reason])
 }
 
 export const UNRECOVERABLE_EVENT_REASONS = reasonsWithAction(
@@ -2511,7 +2513,6 @@ export const GRACE_EVENT_REASONS = reasonsWithAction(
 )
 
 export const DEFAULT_EVENT_GRACE_MS = ruleGraceMs(
-  'FailedMount',
   ERROR_POLICY.eventReasons.FailedMount
 )
 
@@ -2527,7 +2528,7 @@ export function getEventGraceMs(reason = 'FailedMount'): number {
     }
     return graceSeconds * 1000
   }
-  return ruleGraceMs(reason, ERROR_POLICY.eventReasons[reason])
+  return ruleGraceMs(ERROR_POLICY.eventReasons[reason])
 }
 
 export const UNRECOVERABLE_TERMINATED_REASONS = reasonsWithAction(
@@ -2720,14 +2721,28 @@ function eventTimestampMs(event: k8s.CoreV1Event): number {
   for (const value of [
     event.lastTimestamp,
     event.eventTime,
-    event.firstTimestamp
+    event.firstTimestamp,
+    event.series?.lastObservedTime
   ]) {
-    // eventTime is a V1MicroTime, i.e. a Date subclass as well.
+    // eventTime / lastObservedTime are V1MicroTime, i.e. Date subclasses too.
     if (value instanceof Date && value.getTime() > newest) {
       newest = value.getTime()
     }
   }
   return newest
+}
+
+function eventFirstTimestampMs(event: k8s.CoreV1Event): number {
+  let earliest = 0
+  for (const value of [event.firstTimestamp, event.eventTime]) {
+    if (value instanceof Date && value.getTime() > 0) {
+      const ms = value.getTime()
+      if (earliest === 0 || ms < earliest) {
+        earliest = ms
+      }
+    }
+  }
+  return earliest
 }
 
 // Maps an event's involvedObject.fieldPath (e.g. "spec.containers{job}") back
@@ -2892,41 +2907,87 @@ export async function getPodEventErrors(
   }
 
   const errors: string[] = []
-  const seenReasons = new Set<string>()
   const seenGraceReasons = new Set<string>()
+  // Aggregate all events of a reason so the grace window follows the event's
+  // own first/last timestamps rather than stale events left after recovery.
+  const grouped = new Map<
+    string,
+    {
+      event: k8s.CoreV1Event
+      immediate: boolean
+      firstTs: number
+      lastTs: number
+    }
+  >()
   for (const e of items) {
     if (e.type !== 'Warning' || !e.reason) {
       continue
     }
     const isImmediate = unrecoverableReasons.has(e.reason)
     const isGrace = GRACE_EVENT_REASONS.has(e.reason)
-    if ((!isImmediate && !isGrace) || seenReasons.has(e.reason)) {
+    if (!isImmediate && !isGrace) {
       continue
     }
+    const firstTs = eventFirstTimestampMs(e)
+    const lastTs = eventTimestampMs(e)
+    const existing = grouped.get(e.reason)
+    if (!existing) {
+      grouped.set(e.reason, {
+        event: e,
+        immediate: isImmediate,
+        firstTs,
+        lastTs
+      })
+    } else {
+      if (
+        firstTs > 0 &&
+        (existing.firstTs === 0 || firstTs < existing.firstTs)
+      ) {
+        existing.firstTs = firstTs
+      }
+      if (lastTs > existing.lastTs) {
+        existing.lastTs = lastTs
+      }
+    }
+  }
+
+  for (const [reason, g] of Array.from(grouped.entries())) {
+    const e = g.event
+    const isGrace = !g.immediate
     let graceMs = 0
-    if (!isImmediate) {
+    if (isGrace) {
       if (!grace) {
         continue
       }
-      seenGraceReasons.add(e.reason)
-      if (!grace.firstSeen.has(e.reason)) {
-        grace.firstSeen.set(e.reason, grace.now)
-      }
-      const startedAt = grace.firstSeen.get(e.reason) as number
-      graceMs = grace.getGraceMs(e.reason)
-      if (grace.now - startedAt < graceMs) {
-        continue
+      seenGraceReasons.add(reason)
+      graceMs = grace.getGraceMs(reason)
+      if (graceMs > 0) {
+        const startedAt = g.firstTs > 0 ? g.firstTs : g.lastTs
+        if (startedAt > 0) {
+          grace.firstSeen.delete(reason)
+          if (g.lastTs - startedAt < graceMs) {
+            continue
+          }
+        } else {
+          if (!grace.firstSeen.has(reason)) {
+            grace.firstSeen.set(reason, grace.now)
+          }
+          const observedAt = grace.firstSeen.get(reason) as number
+          if (grace.now - observedAt < graceMs) {
+            continue
+          }
+        }
       }
     }
-    seenReasons.add(e.reason)
     const count = e.count && e.count > 1 ? ` (x${e.count})` : ''
-    const qualifier = isGrace
-      ? ` (persisted for over ${Math.round(graceMs / 1000)}s)`
-      : ''
-    const reason = `  ✗ event: ${e.reason}${count}${qualifier}`
+    const qualifier =
+      isGrace && grace && graceMs > 0
+        ? ` (persisted for over ${Math.round(graceMs / 1000)}s)`
+        : ''
+    const label = `  ✗ event: ${reason}${count}${qualifier}`
     const detail = e.message ? `\n    ${e.message}` : ''
-    const hint = getEventReasonHint(e.reason)
-    errors.push(`${reason}${detail}\n${hint}`)
+    const hint = getEventReasonHint(reason)
+    errors.push(`${label}${detail}\n${hint}`)
   }
   if (grace) {
     for (const reason of Array.from(grace.firstSeen.keys())) {
@@ -3161,7 +3222,12 @@ export async function waitForPodPhases(
     // reported with actionable hints. Fall back to the generic "is unhealthy"
     // message when no specific error is found.
     if (!backOffPhases.has(phase)) {
-      const errors = await checkUnrecoverableErrors(pod, podName)
+      // The pod already stopped; surface grace-limited event reasons as hints.
+      const errors = await checkUnrecoverableErrors(pod, podName, {
+        firstSeen: new Map(),
+        getGraceMs: () => 0,
+        now: Date.now()
+      })
       const details = await describePodFailure(podName)
       if (errors.length > 0) {
         throw new Error(
