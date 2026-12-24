@@ -144,7 +144,9 @@ describe('renderPlacementBox', () => {
 describe('bold emphasis', () => {
   const BOLD = '\u001b[1m'
   const RESET = '\u001b[0m'
-  const strip = (line: string): string => line.replace(/\u001b\[[0-9;]*m/g, '')
+  const strip = (line: string): string =>
+    // eslint-disable-next-line no-control-regex
+    line.replace(/\u001b\[[0-9;]*m/g, '')
 
   it('wraps a bold value without changing the frame width', () => {
     const lines = renderPlacementBox(
@@ -173,6 +175,7 @@ describe('bold emphasis', () => {
       't'
     )
     expect(box).toContain(`${BOLD}cluster=c1${RESET}  policy=p`)
+    // eslint-disable-next-line no-control-regex
     expect(box.match(/\u001b\[1m/g)).toHaveLength(1)
   })
 

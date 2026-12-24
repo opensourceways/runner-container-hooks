@@ -21,6 +21,7 @@ import {
   mergeObjectMeta,
   fixArgs,
   listDirAllCommand,
+  listFilesStatCommand,
   sleep,
   retryK8sApiCall,
   isK8sApiNotFoundError,
@@ -32,6 +33,9 @@ import {
   WORK_VOLUME
 } from './utils'
 import * as shlex from 'shlex'
+import { ERROR_POLICY, FailureRule } from './error-policy'
+
+export { ERROR_POLICY } from './error-policy'
 
 const kc = new k8s.KubeConfig()
 
@@ -41,7 +45,7 @@ const k8sApi = kc.makeApiClient(k8s.CoreV1Api)
 const k8sBatchV1Api = kc.makeApiClient(k8s.BatchV1Api)
 const k8sAuthorizationV1Api = kc.makeApiClient(k8s.AuthorizationV1Api)
 
-const DEFAULT_WAIT_FOR_POD_TIME_SECONDS = 10 * 60 // 10 min
+const DEFAULT_WAIT_FOR_POD_TIME_SECONDS = ERROR_POLICY.prepareJobTimeoutSeconds
 
 // The node-side blackhole observed on the HK CI nodes lasts up to ~127s (the
 // kernel SYN retry budget), which is longer than the default 4-attempt policy
@@ -675,9 +679,14 @@ export function podExtractScript(
   const errFile = '/tmp/.hooks-tar.err'
   const stdinPart = stdinRedirect ? ` ${stdinRedirect}` : ''
   const tarCommand = `tar xf - --no-same-owner -C ${shlex.quote(containerPath)}${stdinPart}`
+  const quotedPath = shlex.quote(containerPath)
+  // Some minimal job images (e.g. openEuler 24.03) have no `find`; without
+  // a fallback the permission fixup would fail silently under 2>/dev/null.
   const fixup =
-    `find ${shlex.quote(containerPath)} -type f -exec chmod u+rw {} \\; 2>/dev/null; ` +
-    `find ${shlex.quote(containerPath)} -type d -exec chmod u+rwx {} \\; 2>/dev/null; ` +
+    `if command -v find >/dev/null 2>&1; then ` +
+    `find ${quotedPath} -type f -exec chmod u+rw {} \\; 2>/dev/null; ` +
+    `find ${quotedPath} -type d -exec chmod u+rwx {} \\; 2>/dev/null; ` +
+    `else chmod -R u+rwX ${quotedPath} 2>/dev/null; fi; ` +
     `sync 2>/dev/null || true`
   return (
     // A subshell probe: a read-only rootfs fails the redirection inside
@@ -1031,7 +1040,7 @@ function filterExcludedListing(lines: string[], matchers: RegExp[]): string[] {
 // `stat -c '%Y %s %n'` prints "<mtime> <size> <name>" for every file below dir.
 // Both GNU and busybox stat support this format; busybox find lacks -printf.
 function syncDirectoryStatCommand(dir: string): string {
-  return `cd ${shlex.quote(dir)} && find . -type f -not -path '*/_runner_hook_responses*' -exec stat -c '%Y %s %n' {} \\;`
+  return listFilesStatCommand(dir, '%Y %s %n')
 }
 
 function signatureFromStatLines(
@@ -2445,67 +2454,35 @@ export async function pruneSecrets(
   )
 }
 
-export const UNRECOVERABLE_WAITING_REASONS = new Set([
-  // Image name is syntactically invalid — cannot self-heal without a config fix.
-  'InvalidImageName',
-  // Container spec is invalid (bad env vars, resource limits, securityContext) —
-  // cannot self-heal without a config fix.
-  'CreateContainerConfigError'
-  // CreateContainerError is excluded: it is sometimes emitted transiently by the
-  // container runtime (e.g. during a node-level runtime restart). It can
-  // self-resolve on the next kubelet retry cycle.
-  //
-  // ImagePullBackOff and ErrImagePull are also excluded from this set. k8s
-  // promotes to ImagePullBackOff from the second pull attempt, so fast-failing
-  // on it would kill jobs during a transient network outage. They are instead
-  // handled by the image-pull grace window in waitForPodPhases (see
-  // IMAGE_PULL_WAITING_REASONS / evaluateImagePullFailures): the hook waits a
-  // bounded grace period for the pull to self-heal and only then fails, unless
-  // the waiting message positively identifies a permanent cause.
-])
+function reasonsWithAction(
+  rules: Record<string, FailureRule>,
+  action: FailureRule['action']
+): Set<string> {
+  return new Set(
+    Object.entries(rules)
+      .filter(([, rule]) => rule.action === action)
+      .map(([reason]) => reason)
+  )
+}
 
-// Waiting reasons that indicate the container image could not be pulled yet.
-// Unlike UNRECOVERABLE_WAITING_REASONS these are NOT failed instantly: a pull
-// can be stuck transiently (DNS/TLS/registry outage) and self-heal on a later
-// kubelet retry. waitForPodPhases gives them a bounded grace period (see
-// getImagePullGraceMs / evaluateImagePullFailures) and only fails once that
-// grace is exceeded without recovery — or immediately when the waiting message
-// positively identifies a permanent cause (see PERMANENT_IMAGE_PULL_PATTERNS).
-export const IMAGE_PULL_WAITING_REASONS = new Set([
-  'ImagePullBackOff',
-  'ErrImagePull'
-])
+function ruleGraceMs(rule: FailureRule | undefined): number {
+  return rule?.action === 'wait' ? Math.max(0, rule.graceSeconds) * 1000 : 0
+}
 
-// Waiting messages that POSITIVELY IDENTIFY a permanent image-pull failure that
-// will not self-heal even if the network recovers (wrong image/tag, missing
-// registry repository, invalid credentials). When one of these matches,
-// fast-fail immediately, skipping the grace period. Anything else (network /
-// TLS / timeout errors) is treated as transient and given the grace window.
-//
-// Permanent examples (WILL fast-fail immediately):
-//   "pull access denied for nope/nonexistent, repository does not exist or may require 'docker login'"
-//   "manifest for nope:latest not found"
-//   "unauthorized: authentication required"
-//
-// Transient examples (grace window applies):
-//   "dial tcp 10.0.0.1:443: connect: connection refused"
-//   "TLS handshake timeout"
-//   "failed to resolve reference: ... i/o timeout"
-export const PERMANENT_IMAGE_PULL_PATTERNS: readonly RegExp[] = [
-  /manifest .*not found/i,
-  /pull access denied/i,
-  /unauthorized/i,
-  /repository does not exist/i,
-  /image not known/i,
-  /denied: requested access/i,
-  /no such image/i
-]
+export const UNRECOVERABLE_WAITING_REASONS = reasonsWithAction(
+  ERROR_POLICY.waitingReasons,
+  'fail'
+)
+export const IMAGE_PULL_WAITING_REASONS = reasonsWithAction(
+  ERROR_POLICY.waitingReasons,
+  'wait'
+)
+export const PERMANENT_IMAGE_PULL_PATTERNS: readonly RegExp[] =
+  ERROR_POLICY.imagePull.permanentMessagePatterns
+export const DEFAULT_IMAGE_PULL_GRACE_MS = ruleGraceMs(
+  ERROR_POLICY.waitingReasons.ImagePullBackOff
+)
 
-export const DEFAULT_IMAGE_PULL_GRACE_MS = 5 * 60 * 1000 // 5 min
-
-// How long an image-pull failure may persist before the hook gives up. Reads
-// ACTIONS_RUNNER_K8S_IMAGE_PULL_GRACE_SECONDS (default 300). A value of 0
-// restores the old behavior: fail as soon as the pull failure is observed.
 export function getImagePullGraceMs(): number {
   const envGraceSeconds =
     process.env['ACTIONS_RUNNER_K8S_IMAGE_PULL_GRACE_SECONDS']
@@ -2522,36 +2499,48 @@ export function getImagePullGraceMs(): number {
   return graceSeconds * 1000
 }
 
-// Pod *event* reasons (from the event stream, not container status) that
-// indicate a permanent failure the pod will never recover from on its own.
-// These surface as Warning events on the pod (visible via `kubectl describe`)
-// rather than in container.status.state.waiting.reason, so they need a separate
-// list + a separate (async) detection path.
-//
-//   - FailedMount: a volume cannot be mounted (e.g. hostPath `type: Directory`
-//     pointing at a path that does not exist on the node, missing PVC, missing
-//     Secret/ConfigMap volume). The container stays in `ContainerCreating`
-//     waiting state, which is NOT in UNRECOVERABLE_WAITING_REASONS, so without
-//     this check the hook polls until the 3600s timeout.
-//   - FailedBinding: a PVC could not be bound (no matching PV, storage class
-//     misconfiguration). Usually paired with FailedMount once the pod retries.
-//
-// FailedScheduling is deliberately NOT in this list: a single scheduler message
-// routinely mixes a normal "some nodes don't match the node selector" line with
-// real capacity shortages ("6 Insufficient cpu"), so matching on message text
-// cannot reliably tell a permanent failure from a transient one. Jobs waiting
-// for nodes to scale up would be killed within seconds. Such pods keep queuing
-// until the prepare job timeout instead.
-export const UNRECOVERABLE_EVENT_REASONS = new Set([
-  'FailedMount',
-  'FailedBinding'
-])
+function getWaitingGraceMs(reason: string): number {
+  if (
+    IMAGE_PULL_WAITING_REASONS.has(reason) &&
+    process.env['ACTIONS_RUNNER_K8S_IMAGE_PULL_GRACE_SECONDS']
+  ) {
+    return getImagePullGraceMs()
+  }
+  return ruleGraceMs(ERROR_POLICY.waitingReasons[reason])
+}
 
-export const UNRECOVERABLE_TERMINATED_REASONS = new Set([
-  'OOMKilled',
-  'Error',
-  'FailedPostStartHookError'
-])
+export const UNRECOVERABLE_EVENT_REASONS = reasonsWithAction(
+  ERROR_POLICY.eventReasons,
+  'fail'
+)
+export const GRACE_EVENT_REASONS = reasonsWithAction(
+  ERROR_POLICY.eventReasons,
+  'wait'
+)
+
+export const DEFAULT_EVENT_GRACE_MS = ruleGraceMs(
+  ERROR_POLICY.eventReasons.FailedMount
+)
+
+export function getEventGraceMs(reason = 'FailedMount'): number {
+  const envGraceSeconds = process.env['ACTIONS_RUNNER_K8S_EVENT_GRACE_SECONDS']
+  if (envGraceSeconds) {
+    const graceSeconds = parseInt(envGraceSeconds, 10)
+    if (Number.isNaN(graceSeconds) || graceSeconds < 0) {
+      core.warning(
+        `Event grace is invalid ("${envGraceSeconds}"): use an int >= 0, falling back to ${DEFAULT_EVENT_GRACE_MS / 1000}s`
+      )
+      return DEFAULT_EVENT_GRACE_MS
+    }
+    return graceSeconds * 1000
+  }
+  return ruleGraceMs(ERROR_POLICY.eventReasons[reason])
+}
+
+export const UNRECOVERABLE_TERMINATED_REASONS = reasonsWithAction(
+  ERROR_POLICY.terminatedReasons,
+  'fail'
+)
 
 // Maximum number of Warning events to include in a pod's failure description so
 // that the GitHub Actions log is not flooded.
@@ -2656,6 +2645,16 @@ export function getContainerErrors(pod: k8s.V1Pod): string[] {
   return errors
 }
 
+function findWaitingContainer(
+  pod: k8s.V1Pod,
+  name: string
+): k8s.V1ContainerStatus | undefined {
+  return [
+    ...(pod.status?.initContainerStatuses ?? []),
+    ...(pod.status?.containerStatuses ?? [])
+  ].find(cs => cs.name === name)
+}
+
 // Tracks, per container, the first time it was observed in an image-pull-failure
 // waiting state (ImagePullBackOff / ErrImagePull) and reports an error for any
 // container whose failure has either (a) persisted continuously beyond graceMs,
@@ -2667,7 +2666,7 @@ export function getContainerErrors(pod: k8s.V1Pod): string[] {
 export function evaluateImagePullFailures(
   pod: k8s.V1Pod,
   firstSeen: Map<string, number>,
-  graceMs: number,
+  graceMs: number | undefined,
   now: number
 ): string[] {
   const allStatuses = [
@@ -2688,13 +2687,14 @@ export function evaluateImagePullFailures(
     const startedAt = firstSeen.get(cs.name) as number
     const message = waiting.message ?? ''
     const permanent = PERMANENT_IMAGE_PULL_PATTERNS.some(p => p.test(message))
+    const effectiveGraceMs = graceMs ?? getWaitingGraceMs(waiting.reason)
     const elapsed = now - startedAt
-    if (!permanent && elapsed < graceMs) {
+    if (!permanent && elapsed < effectiveGraceMs) {
       continue
     }
     const qualifier = permanent
       ? '(permanent image error)'
-      : `(image pull failed for over ${Math.round(graceMs / 1000)}s)`
+      : `(image pull failed for over ${Math.round(effectiveGraceMs / 1000)}s)`
     const reason = `  ✗ container "${cs.name}": ${waiting.reason} ${qualifier}`
     const detail = message ? `\n    ${message}` : ''
     const hint = `\n${getWaitingReasonHint(waiting.reason)}`
@@ -2716,31 +2716,39 @@ export function evaluateImagePullFailures(
 // is actively pulling from one that is merely waiting out its backoff (both
 // report ImagePullBackOff), so these events are the only reliable signal that a
 // pull is currently in flight.
-const IMAGE_PULL_STARTED_EVENT_REASON = 'Pulling'
-// The pull-failure reason depends on the kubelet build: upstream uses the
-// pkg/kubelet/events constants ("Failed" / "BackOff" / "InspectFailed"), while
-// some distributions emit "FailedPullImage" / "BackOffPullImage". Accept both.
-const IMAGE_PULL_FAILED_EVENT_REASONS = new Set([
-  'FailedPullImage',
-  'BackOffPullImage',
-  'Failed',
-  'BackOff',
-  'InspectFailed'
-])
+const IMAGE_PULL_STARTED_EVENT_REASON =
+  ERROR_POLICY.imagePull.startedEventReason
+const IMAGE_PULL_FAILED_EVENT_REASONS = new Set(
+  ERROR_POLICY.imagePull.failedEventReasons
+)
 
 function eventTimestampMs(event: k8s.CoreV1Event): number {
   let newest = 0
   for (const value of [
     event.lastTimestamp,
     event.eventTime,
-    event.firstTimestamp
+    event.firstTimestamp,
+    event.series?.lastObservedTime
   ]) {
-    // eventTime is a V1MicroTime, i.e. a Date subclass as well.
+    // eventTime / lastObservedTime are V1MicroTime, i.e. Date subclasses too.
     if (value instanceof Date && value.getTime() > newest) {
       newest = value.getTime()
     }
   }
   return newest
+}
+
+function eventFirstTimestampMs(event: k8s.CoreV1Event): number {
+  let earliest = 0
+  for (const value of [event.firstTimestamp, event.eventTime]) {
+    if (value instanceof Date && value.getTime() > 0) {
+      const ms = value.getTime()
+      if (earliest === 0 || ms < earliest) {
+        earliest = ms
+      }
+    }
+  }
+  return earliest
 }
 
 // Maps an event's involvedObject.fieldPath (e.g. "spec.containers{job}") back
@@ -2871,15 +2879,20 @@ function getEventReasonHint(reason: string): string {
   }
 }
 
-// Inspects the pod's Warning events for reasons in UNRECOVERABLE_EVENT_REASONS.
-// FailedScheduling is intentionally not included (see the constant's comment):
-// the pod keeps queuing until the prepare job timeout. Best-effort: if events
-// cannot be listed (e.g. the optional 'events' RBAC permission is missing) it
-// returns [] instead of blocking container-level fast-fail detection.
-// Deduplicates by reason so a repeatedly-retried event is reported once.
-export async function getPodEventErrors(podName: string): Promise<string[]> {
+export interface EventGraceContext {
+  firstSeen: Map<string, number>
+  getGraceMs: (reason: string) => number
+  now: number
+}
+
+// Inspects pod Warning events; immediate reasons fail now, grace reasons only
+// after persisting past their grace window. Best-effort when events are unreadable.
+export async function getPodEventErrors(
+  podName: string,
+  grace?: EventGraceContext
+): Promise<string[]> {
   const unrecoverableReasons = getUnrecoverableEventReasons()
-  if (unrecoverableReasons.size === 0) {
+  if (unrecoverableReasons.size === 0 && GRACE_EVENT_REASONS.size === 0) {
     return []
   }
 
@@ -2900,24 +2913,94 @@ export async function getPodEventErrors(podName: string): Promise<string[]> {
   }
 
   const errors: string[] = []
-  const seenReasons = new Set<string>()
+  const seenGraceReasons = new Set<string>()
+  // Aggregate all events of a reason so the grace window follows the event's
+  // own first/last timestamps rather than stale events left after recovery.
+  const grouped = new Map<
+    string,
+    {
+      event: k8s.CoreV1Event
+      immediate: boolean
+      firstTs: number
+      lastTs: number
+    }
+  >()
   for (const e of items) {
-    if (
-      e.type !== 'Warning' ||
-      !e.reason ||
-      !unrecoverableReasons.has(e.reason)
-    ) {
+    if (e.type !== 'Warning' || !e.reason) {
       continue
     }
-    if (seenReasons.has(e.reason)) {
+    const isImmediate = unrecoverableReasons.has(e.reason)
+    const isGrace = GRACE_EVENT_REASONS.has(e.reason)
+    if (!isImmediate && !isGrace) {
       continue
     }
-    seenReasons.add(e.reason)
+    const firstTs = eventFirstTimestampMs(e)
+    const lastTs = eventTimestampMs(e)
+    const existing = grouped.get(e.reason)
+    if (!existing) {
+      grouped.set(e.reason, {
+        event: e,
+        immediate: isImmediate,
+        firstTs,
+        lastTs
+      })
+    } else {
+      if (
+        firstTs > 0 &&
+        (existing.firstTs === 0 || firstTs < existing.firstTs)
+      ) {
+        existing.firstTs = firstTs
+      }
+      if (lastTs > existing.lastTs) {
+        existing.lastTs = lastTs
+      }
+    }
+  }
+
+  for (const [reason, g] of Array.from(grouped.entries())) {
+    const e = g.event
+    const isGrace = !g.immediate
+    let graceMs = 0
+    if (isGrace) {
+      if (!grace) {
+        continue
+      }
+      seenGraceReasons.add(reason)
+      graceMs = grace.getGraceMs(reason)
+      if (graceMs > 0) {
+        const startedAt = g.firstTs > 0 ? g.firstTs : g.lastTs
+        if (startedAt > 0) {
+          grace.firstSeen.delete(reason)
+          if (g.lastTs - startedAt < graceMs) {
+            continue
+          }
+        } else {
+          if (!grace.firstSeen.has(reason)) {
+            grace.firstSeen.set(reason, grace.now)
+          }
+          const observedAt = grace.firstSeen.get(reason) as number
+          if (grace.now - observedAt < graceMs) {
+            continue
+          }
+        }
+      }
+    }
     const count = e.count && e.count > 1 ? ` (x${e.count})` : ''
-    const reason = `  ✗ event: ${e.reason}${count}`
+    const qualifier =
+      isGrace && grace && graceMs > 0
+        ? ` (persisted for over ${Math.round(graceMs / 1000)}s)`
+        : ''
+    const label = `  ✗ event: ${reason}${count}${qualifier}`
     const detail = e.message ? `\n    ${e.message}` : ''
-    const hint = getEventReasonHint(e.reason)
-    errors.push(`${reason}${detail}\n${hint}`)
+    const hint = getEventReasonHint(reason)
+    errors.push(`${label}${detail}\n${hint}`)
+  }
+  if (grace) {
+    for (const reason of Array.from(grace.firstSeen.keys())) {
+      if (!seenGraceReasons.has(reason)) {
+        grace.firstSeen.delete(reason)
+      }
+    }
   }
   return errors
 }
@@ -3072,14 +3155,15 @@ export function getPodConditionErrors(_pod: k8s.V1Pod): string[] {
 // attach describePodFailure diagnostics and throw.
 export async function checkUnrecoverableErrors(
   pod: k8s.V1Pod,
-  podName: string
+  podName: string,
+  eventGrace?: EventGraceContext
 ): Promise<string[]> {
   // Deterministic terminal errors on a container (e.g. ImagePullBackOff).
   const containerErrors = getContainerErrors(pod)
   // Terminated container errors (e.g. OOMKilled, non-zero exit) with hints.
   const terminatedErrors = getContainerTerminatedErrors(pod)
   // Best-effort: returns [] when the optional events RBAC permission is absent.
-  const eventErrors = await getPodEventErrors(podName)
+  const eventErrors = await getPodEventErrors(podName, eventGrace)
   // Conditions are set near-instantly by the scheduler while events may take
   // a few extra seconds to propagate, so always run the check. Deduplicate
   // against events so the same FailedScheduling isn't printed twice.
@@ -3107,7 +3191,7 @@ export async function waitForPodPhases(
   // Per-container first-observation timestamps for the image-pull grace window
   // (see evaluateImagePullFailures). Mutated in place across poll iterations.
   const imagePullFirstSeen = new Map<string, number>()
-  const imagePullGraceMs = getImagePullGraceMs()
+  const eventGraceFirstSeen = new Map<string, number>()
   let phase: PodPhase = PodPhase.UNKNOWN
   while (true) {
     let pod: k8s.V1Pod
@@ -3144,7 +3228,12 @@ export async function waitForPodPhases(
     // reported with actionable hints. Fall back to the generic "is unhealthy"
     // message when no specific error is found.
     if (!backOffPhases.has(phase)) {
-      const errors = await checkUnrecoverableErrors(pod, podName)
+      // The pod already stopped; surface grace-limited event reasons as hints.
+      const errors = await checkUnrecoverableErrors(pod, podName, {
+        firstSeen: new Map(),
+        getGraceMs: () => 0,
+        now: Date.now()
+      })
       const details = await describePodFailure(podName)
       if (errors.length > 0) {
         throw new Error(
@@ -3164,10 +3253,10 @@ export async function waitForPodPhases(
     let imagePullErrors = evaluateImagePullFailures(
       pod,
       imagePullFirstSeen,
-      imagePullGraceMs,
+      undefined,
       now
     )
-    if (imagePullErrors.length > 0 && imagePullGraceMs > 0) {
+    if (imagePullErrors.length > 0) {
       // A retry that is actively pulling looks exactly like one waiting out its
       // backoff (both report ImagePullBackOff). Before failing, restart the
       // grace window for every container whose latest pull attempt started
@@ -3179,7 +3268,9 @@ export async function waitForPodPhases(
       let resumed = false
       for (const name of Array.from(inProgress)) {
         const startedAt = imagePullFirstSeen.get(name)
-        if (startedAt !== undefined && now - startedAt >= imagePullGraceMs) {
+        const waiting = findWaitingContainer(pod, name)?.state?.waiting
+        const graceMs = getWaitingGraceMs(waiting?.reason ?? 'ImagePullBackOff')
+        if (startedAt !== undefined && now - startedAt >= graceMs) {
           imagePullFirstSeen.set(name, now)
           resumed = true
         }
@@ -3188,12 +3279,16 @@ export async function waitForPodPhases(
         imagePullErrors = evaluateImagePullFailures(
           pod,
           imagePullFirstSeen,
-          imagePullGraceMs,
+          undefined,
           now
         )
       }
     }
-    const errors = await checkUnrecoverableErrors(pod, podName)
+    const errors = await checkUnrecoverableErrors(pod, podName, {
+      firstSeen: eventGraceFirstSeen,
+      getGraceMs: getEventGraceMs,
+      now
+    })
     const allErrors = [...imagePullErrors, ...errors]
     if (allErrors.length > 0) {
       const details = await describePodFailure(podName)

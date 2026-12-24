@@ -36,7 +36,10 @@ rules:
   `FailedScheduling` events are reported in diagnostics but never trigger a fast
   fail: the pod keeps queuing until the prepare-job timeout, because a single
   scheduler message often mixes normal node-affinity exclusions with real
-  capacity shortages.
+  capacity shortages. `FailedMount` and `FailedBinding` events only trigger a
+  fast fail after persisting past `ACTIONS_RUNNER_K8S_EVENT_GRACE_SECONDS`
+  (default 300s), so a transient mount/binding failure that kubelet recovers on
+  retry does not kill the job.
 ```
 - apiGroups: [""]
   resources: ["events"]
@@ -50,6 +53,11 @@ rules:
     - `RUNNER_WORKSPACE` is expected to be set to the workspace of the runner
     - `GITHUB_WORKSPACE` is expected to be set to the workspace of the job
 - Optional tuning env's
+    - Error classification and wait times are defined in one config file:
+      `packages/k8s/src/k8s/error-policy.ts` (`ERROR_POLICY`). Each waiting,
+      terminated, or event reason picks `action: 'fail' | 'wait' | 'ignore'`;
+      `wait` entries require `graceSeconds` and fail only after that window. The
+      env vars below can still override these defaults at runtime.
     - `ACTIONS_RUNNER_K8S_UNRECOVERABLE_WAITING_REASONS` — comma-separated list of
       extra container `waiting` reasons that should be treated as deterministic
       terminal failures (fail fast instead of waiting for the timeout). These are
@@ -58,7 +66,8 @@ rules:
       are truly unrecoverable for your workloads (e.g. `CrashLoopBackOff`).
     - `ACTIONS_RUNNER_K8S_IMAGE_PULL_GRACE_SECONDS` — how long `ImagePullBackOff`
       / `ErrImagePull` may persist before the hook fails the job (default `300`,
-      i.e. 5 minutes). The pod is given this window to self-heal, e.g. during a
+      i.e. 5 minutes). Only affects image-pull waiting reasons, not other `wait`
+      entries. The pod is given this window to self-heal, e.g. during a
       transient network outage. When the grace period expires the hook checks
       the pod's events: if the latest `Pulling` event is newer than the latest
       pull failure (`FailedPullImage` / `BackOffPullImage`, or
@@ -71,6 +80,12 @@ rules:
       tag, invalid credentials, missing repository) are detected from the
       waiting message and still fail immediately. Set to `0` to fail as soon as
       the pull failure is observed (the previous behavior).
+    - `ACTIONS_RUNNER_K8S_EVENT_GRACE_SECONDS` — how long an event reason
+      configured as `wait` (default: `FailedMount`, `FailedBinding`) may persist
+      before the hook fails the job (default from `ERROR_POLICY`, `300`, i.e.
+      5 minutes). Persistence follows the event's own first/last timestamps, so
+      a stale event left behind after recovery does not trigger a fail. Set to
+      `0` to fail on the first matching event.
     - `ACTIONS_RUNNER_K8S_LOG_PLACEMENT` — print a framed block to the job log
       (inside the `Initialize containers` step) describing where the job is
       being set up:

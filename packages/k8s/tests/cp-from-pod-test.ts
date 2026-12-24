@@ -1,5 +1,5 @@
 import * as k8s from '@kubernetes/client-node'
-import fs = require('fs')
+import fs from 'fs'
 import * as net from 'net'
 import * as os from 'os'
 import * as path from 'path'
