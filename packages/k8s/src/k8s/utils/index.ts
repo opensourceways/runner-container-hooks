@@ -295,8 +295,40 @@ export async function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
+// Lists every regular file below `dir` with `stat -c <statFormat>`, using the
+// same `./relative` names regardless of which branch runs.
+//
+// The command runs inside the job container, and `find` is not guaranteed to
+// exist there: for example openEuler 24.03 ships coreutils (including `stat`)
+// but no findutils. Fall back to POSIX shell globbing (including hidden files)
+// when `find` is missing so listing verification and sync signatures still
+// work on minimal images.
+export function listFilesStatCommand(dir: string, statFormat: string): string {
+  const quotedDir = shlex.quote(dir)
+  const quotedFormat = shlex.quote(statFormat)
+  return (
+    `cd ${quotedDir} || exit 1\n` +
+    `if command -v find >/dev/null 2>&1; then\n` +
+    `  find . -type f -not -path '*/_runner_hook_responses*' -exec stat -c ${quotedFormat} {} \\;\n` +
+    `else\n` +
+    `  list_files_stat() {\n` +
+    `    for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do\n` +
+    `      if [ -L "$entry" ]; then continue; fi\n` +
+    `      case "$entry" in */_runner_hook_responses*) continue;; esac\n` +
+    `      if [ -f "$entry" ]; then\n` +
+    `        stat -c ${quotedFormat} "$entry"\n` +
+    `      elif [ -d "$entry" ]; then\n` +
+    `        list_files_stat "$entry"\n` +
+    `      fi\n` +
+    `    done\n` +
+    `  }\n` +
+    `  list_files_stat .\n` +
+    `fi`
+  )
+}
+
 export function listDirAllCommand(dir: string): string {
-  return `cd ${shlex.quote(dir)} && find . -type f -not -path '*/_runner_hook_responses*' -exec stat -c '%s %n' {} \\;`
+  return listFilesStatCommand(dir, '%s %n')
 }
 
 const RETRYABLE_NETWORK_ERROR_CODES = new Set([

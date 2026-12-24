@@ -21,6 +21,7 @@ import {
   mergeObjectMeta,
   fixArgs,
   listDirAllCommand,
+  listFilesStatCommand,
   sleep,
   retryK8sApiCall,
   isK8sApiNotFoundError,
@@ -675,9 +676,14 @@ export function podExtractScript(
   const errFile = '/tmp/.hooks-tar.err'
   const stdinPart = stdinRedirect ? ` ${stdinRedirect}` : ''
   const tarCommand = `tar xf - --no-same-owner -C ${shlex.quote(containerPath)}${stdinPart}`
+  const quotedPath = shlex.quote(containerPath)
+  // Some minimal job images (e.g. openEuler 24.03) have no `find`; without
+  // a fallback the permission fixup would fail silently under 2>/dev/null.
   const fixup =
-    `find ${shlex.quote(containerPath)} -type f -exec chmod u+rw {} \\; 2>/dev/null; ` +
-    `find ${shlex.quote(containerPath)} -type d -exec chmod u+rwx {} \\; 2>/dev/null; ` +
+    `if command -v find >/dev/null 2>&1; then ` +
+    `find ${quotedPath} -type f -exec chmod u+rw {} \\; 2>/dev/null; ` +
+    `find ${quotedPath} -type d -exec chmod u+rwx {} \\; 2>/dev/null; ` +
+    `else chmod -R u+rwX ${quotedPath} 2>/dev/null; fi; ` +
     `sync 2>/dev/null || true`
   return (
     // A subshell probe: a read-only rootfs fails the redirection inside
@@ -1031,7 +1037,7 @@ function filterExcludedListing(lines: string[], matchers: RegExp[]): string[] {
 // `stat -c '%Y %s %n'` prints "<mtime> <size> <name>" for every file below dir.
 // Both GNU and busybox stat support this format; busybox find lacks -printf.
 function syncDirectoryStatCommand(dir: string): string {
-  return `cd ${shlex.quote(dir)} && find . -type f -not -path '*/_runner_hook_responses*' -exec stat -c '%Y %s %n' {} \\;`
+  return listFilesStatCommand(dir, '%Y %s %n')
 }
 
 function signatureFromStatLines(
