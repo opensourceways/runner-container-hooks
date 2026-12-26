@@ -3,9 +3,12 @@ import * as http from 'http'
 import * as os from 'os'
 import * as path from 'path'
 import {
+  PUSH_CIRCUIT_FAILURE_THRESHOLD,
+  PUSH_CIRCUIT_OPEN_MS,
   buildFileSyncPushUrl,
   classifyFileSyncFailure,
   completeFileSync,
+  deleteFileSyncMetricsGroup,
   recordFileSyncAttempt,
   renderFileSyncMetrics,
   resetFileSyncMetricsCache
@@ -247,7 +250,8 @@ describe('file sync metrics', () => {
           durationSum: 0,
           durationBuckets: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         }
-      }
+      },
+      push: { consecutiveFailures: 0, circuitOpenUntil: 0 }
     })
     expect(text).toContain(
       'ci_runner_hook_file_sync_duration_seconds_bucket{phase="runner_to_pod",le="0.1"} 1'
@@ -293,5 +297,92 @@ describe('file sync metrics', () => {
     const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
     expect(saved.phases.pod_to_runner.failures.transfer_timeout).toBe(1)
     expect(saved.phases.pod_to_runner.durationCount).toBe(1)
+  })
+
+  it('opens a per-pod circuit breaker after consecutive push failures', async () => {
+    const gateway = await startPushgateway(500)
+    try {
+      process.env['RUNNER_HOOK_PUSHGATEWAY_URL'] = gateway.url
+      for (let i = 0; i < PUSH_CIRCUIT_FAILURE_THRESHOLD; i++) {
+        resetFileSyncMetricsCache()
+        await completeFileSync('runner_to_pod', 10)
+      }
+      expect(gateway.requests).toHaveLength(PUSH_CIRCUIT_FAILURE_THRESHOLD)
+      const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+      expect(saved.push.consecutiveFailures).toBe(
+        PUSH_CIRCUIT_FAILURE_THRESHOLD
+      )
+      expect(saved.push.circuitOpenUntil).toBeGreaterThan(Date.now())
+
+      // Further syncs within the open window must not wait on the Pushgateway.
+      resetFileSyncMetricsCache()
+      await completeFileSync('runner_to_pod', 10)
+      expect(gateway.requests).toHaveLength(PUSH_CIRCUIT_FAILURE_THRESHOLD)
+
+      // Once the circuit window expires, pushing resumes and success resets it.
+      saved.push.circuitOpenUntil = Date.now() - PUSH_CIRCUIT_OPEN_MS
+      fs.writeFileSync(stateFile, JSON.stringify(saved), 'utf8')
+      resetFileSyncMetricsCache()
+      await completeFileSync('runner_to_pod', 10)
+      expect(gateway.requests).toHaveLength(PUSH_CIRCUIT_FAILURE_THRESHOLD + 1)
+    } finally {
+      await gateway.close()
+    }
+  })
+
+  it('resets the circuit breaker state after a successful push', async () => {
+    const failing = await startPushgateway(500)
+    try {
+      process.env['RUNNER_HOOK_PUSHGATEWAY_URL'] = failing.url
+      for (let i = 0; i < PUSH_CIRCUIT_FAILURE_THRESHOLD; i++) {
+        resetFileSyncMetricsCache()
+        await completeFileSync('runner_to_pod', 10)
+      }
+      const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+      saved.push.circuitOpenUntil = Date.now() - PUSH_CIRCUIT_OPEN_MS
+      fs.writeFileSync(stateFile, JSON.stringify(saved), 'utf8')
+      resetFileSyncMetricsCache()
+    } finally {
+      await failing.close()
+    }
+    const healthy = await startPushgateway(200)
+    try {
+      process.env['RUNNER_HOOK_PUSHGATEWAY_URL'] = healthy.url
+      await completeFileSync('runner_to_pod', 10)
+      expect(healthy.requests).toHaveLength(1)
+      const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+      expect(saved.push.consecutiveFailures).toBe(0)
+      expect(saved.push.circuitOpenUntil).toBe(0)
+    } finally {
+      await healthy.close()
+    }
+  })
+
+  it('deletes the pod pushgateway group at cleanup', async () => {
+    const gateway = await startPushgateway(200)
+    try {
+      process.env['RUNNER_HOOK_PUSHGATEWAY_URL'] = gateway.url
+      process.env['RUNNER_HOOK_CLUSTER'] = 'hk-ci'
+      process.env['ACTIONS_RUNNER_POD_NAME'] = 'runner-cleanup'
+      await deleteFileSyncMetricsGroup()
+      expect(gateway.requests).toHaveLength(1)
+      expect(gateway.requests[0].method).toBe('DELETE')
+      expect(gateway.requests[0].url).toBe(
+        '/metrics/job/ci_runner_hook/cluster/hk-ci/pod/runner-cleanup'
+      )
+      expect(gateway.requests[0].body).toBe('')
+    } finally {
+      await gateway.close()
+    }
+  })
+
+  it('treats a missing group on DELETE as success and never throws', async () => {
+    const gateway = await startPushgateway(404)
+    try {
+      process.env['RUNNER_HOOK_PUSHGATEWAY_URL'] = gateway.url
+      await expect(deleteFileSyncMetricsGroup()).resolves.toBeUndefined()
+    } finally {
+      await gateway.close()
+    }
   })
 })

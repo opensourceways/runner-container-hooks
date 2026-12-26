@@ -17,8 +17,22 @@
 // cumulative snapshot to the Pushgateway group
 //   /metrics/job/ci_runner_hook/cluster/<cluster>/pod/<pod>
 // when RUNNER_HOOK_PUSHGATEWAY_URL (or PUSHGATEWAY_URL) is configured.
-// Metrics must never break a job step: all persistence/push failures are
-// swallowed and only logged.
+//
+// Lifecycle / protection rules (review of backlog#3626):
+// - Groups are ephemeral: cleanupJob() DELETEs the pod's group when the runner
+//   pod tears down so dead pods do not accumulate ~42 series each in the
+//   central Pushgateway. The last snapshot can race the scrape, so consumers
+//   MUST bind freshness to push_time_seconds{job="ci_runner_hook"} (same
+//   convention as other probes) instead of trusting frozen counters.
+// - Pushing is bounded: 3s timeout per PUT, and 3 consecutive failures open a
+//   5-minute per-pod circuit breaker persisted in the state file so an
+//   unreachable Pushgateway cannot add 3s to every file sync.
+// - Auth: runner pod env is readable by every CI job step, so do NOT inject
+//   PUSHGATEWAY_PASSWORD into runner pods. The hook group should be reachable
+//   via network allowlist without BasicAuth; optional credential support is
+//   kept only for environments that already provide it explicitly.
+// - Metrics must never break a job step: all persistence/push failures are
+//   swallowed and only logged.
 
 import * as core from '@actions/core'
 import * as fs from 'fs'
@@ -59,10 +73,21 @@ interface PhaseState {
   durationBuckets: number[]
 }
 
+interface PushState {
+  consecutiveFailures: number
+  // Epoch milliseconds; while Date.now() < circuitOpenUntil, pushes are skipped.
+  circuitOpenUntil: number
+}
+
 interface MetricsState {
   version: number
   phases: Record<FileSyncPhase, PhaseState>
+  push: PushState
 }
+
+export const PUSH_TIMEOUT_MS = 3000
+export const PUSH_CIRCUIT_FAILURE_THRESHOLD = 3
+export const PUSH_CIRCUIT_OPEN_MS = 5 * 60 * 1000
 
 let cachedPath: string | undefined
 let cachedState: MetricsState | undefined
@@ -109,13 +134,21 @@ function newPhaseState(): PhaseState {
   }
 }
 
+function newPushState(): PushState {
+  return {
+    consecutiveFailures: 0,
+    circuitOpenUntil: 0
+  }
+}
+
 function newState(): MetricsState {
   return {
     version: 1,
     phases: {
       runner_to_pod: newPhaseState(),
       pod_to_runner: newPhaseState()
-    }
+    },
+    push: newPushState()
   }
 }
 
@@ -163,6 +196,14 @@ function normalizeState(raw: unknown): MetricsState {
         (phases as Record<string, unknown>)[phase]
       )
     }
+  }
+  const push = (raw as Record<string, unknown>).push
+  if (push && typeof push === 'object') {
+    const source = push as Record<string, unknown>
+    state.push.consecutiveFailures = nonNegativeNumber(
+      source.consecutiveFailures
+    )
+    state.push.circuitOpenUntil = nonNegativeNumber(source.circuitOpenUntil)
   }
   return state
 }
@@ -329,10 +370,11 @@ export function buildFileSyncPushUrl(baseUrl: string): string {
   return `${baseUrl.replace(/\/+$/, '')}/metrics/job/ci_runner_hook/cluster/${encodeURIComponent(fileSyncCluster())}/pod/${encodeURIComponent(fileSyncPod())}`
 }
 
-async function pushToPushgateway(
+async function requestPushgateway(
   url: string,
-  body: string,
-  timeoutMs = 5000
+  method: 'PUT' | 'DELETE',
+  body: string | undefined,
+  timeoutMs = PUSH_TIMEOUT_MS
 ): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     let parsed: URL
@@ -343,9 +385,10 @@ async function pushToPushgateway(
       return
     }
     const transport = parsed.protocol === 'https:' ? https : http
-    const headers: Record<string, string> = {
-      'Content-Type': 'text/plain; version=0.0.4; charset=utf-8',
-      'Content-Length': String(Buffer.byteLength(body))
+    const headers: Record<string, string> = {}
+    if (body !== undefined) {
+      headers['Content-Type'] = 'text/plain; version=0.0.4; charset=utf-8'
+      headers['Content-Length'] = String(Buffer.byteLength(body))
     }
     const user = envValue('PUSHGATEWAY_USER')
     const password = envValue('PUSHGATEWAY_PASSWORD')
@@ -355,13 +398,16 @@ async function pushToPushgateway(
     }
     const request = transport.request(
       parsed,
-      { method: 'PUT', headers, timeout: timeoutMs },
+      { method, headers, timeout: timeoutMs },
       response => {
         const chunks: Buffer[] = []
         response.on('data', chunk => chunks.push(Buffer.from(chunk)))
         response.on('end', () => {
           const status = response.statusCode ?? 0
-          if (status >= 200 && status < 300) {
+          if (
+            (status >= 200 && status < 300) ||
+            (method === 'DELETE' && status === 404)
+          ) {
             resolve()
           } else {
             reject(
@@ -379,13 +425,33 @@ async function pushToPushgateway(
       )
     })
     request.on('error', reject)
-    request.end(body)
+    request.end(body ?? '')
   })
 }
 
+// Removes this pod's Pushgateway group at runner teardown so dead pods do not
+// leave frozen series behind. Best-effort: never throws.
+export async function deleteFileSyncMetricsGroup(): Promise<void> {
+  const url = fileSyncPushgatewayUrl()
+  if (!url) {
+    return
+  }
+  try {
+    await requestPushgateway(buildFileSyncPushUrl(url), 'DELETE', undefined)
+    core.debug(
+      `[fileSyncMetrics] deleted pushgateway group (cluster=${fileSyncCluster()} pod=${fileSyncPod()})`
+    )
+  } catch (deleteError) {
+    core.warning(
+      `[fileSyncMetrics] delete pushgateway group failed (cluster=${fileSyncCluster()} pod=${fileSyncPod()}): ${errorText(deleteError)}`
+    )
+  }
+}
+
 // Records the outcome of one execCpToPod/execCpFromPod call, persists the
-// cumulative state and pushes it to the Pushgateway when configured. Never
-// throws: metrics are best-effort and must not fail a job step.
+// cumulative state and pushes it to the Pushgateway when configured. Pushes
+// are bounded by a per-pod circuit breaker. Never throws: metrics are
+// best-effort and must not fail a job step.
 export async function completeFileSync(
   phase: FileSyncPhase,
   durationMs: number,
@@ -412,14 +478,54 @@ export async function completeFileSync(
     if (!url) {
       return
     }
+    const now = Date.now()
+    if (state.push.circuitOpenUntil > now) {
+      core.debug(
+        `[fileSyncMetrics] push skipped: circuit open until ${state.push.circuitOpenUntil} (cluster=${fileSyncCluster()} pod=${fileSyncPod()})`
+      )
+      return
+    }
     try {
-      await pushToPushgateway(
+      await requestPushgateway(
         buildFileSyncPushUrl(url),
+        'PUT',
         renderFileSyncMetrics(state)
       )
+      if (
+        state.push.consecutiveFailures !== 0 ||
+        state.push.circuitOpenUntil !== 0
+      ) {
+        state.push.consecutiveFailures = 0
+        state.push.circuitOpenUntil = 0
+        try {
+          saveState(state, statePath)
+        } catch (saveError) {
+          core.debug(
+            `[fileSyncMetrics] failed to persist push state ${statePath}: ${errorText(saveError)}`
+          )
+        }
+      }
     } catch (pushError) {
+      state.push.consecutiveFailures += 1
+      if (
+        state.push.consecutiveFailures >= PUSH_CIRCUIT_FAILURE_THRESHOLD &&
+        state.push.circuitOpenUntil <= now
+      ) {
+        state.push.circuitOpenUntil = now + PUSH_CIRCUIT_OPEN_MS
+      }
+      try {
+        saveState(state, statePath)
+      } catch (saveError) {
+        core.debug(
+          `[fileSyncMetrics] failed to persist push state ${statePath}: ${errorText(saveError)}`
+        )
+      }
+      const circuitNote =
+        state.push.circuitOpenUntil > now
+          ? `; circuit opened for ${Math.round(PUSH_CIRCUIT_OPEN_MS / 1000)}s after ${state.push.consecutiveFailures} consecutive failures`
+          : `; consecutive failures=${state.push.consecutiveFailures}`
       core.warning(
-        `[fileSyncMetrics] push to pushgateway failed (cluster=${fileSyncCluster()} pod=${fileSyncPod()}): ${errorText(pushError)}`
+        `[fileSyncMetrics] push to pushgateway failed (cluster=${fileSyncCluster()} pod=${fileSyncPod()}): ${errorText(pushError)}${circuitNote}`
       )
     }
   } catch (completeError) {
