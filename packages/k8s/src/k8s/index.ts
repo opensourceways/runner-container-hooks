@@ -34,6 +34,7 @@ import {
 } from './utils'
 import * as shlex from 'shlex'
 import { ERROR_POLICY, FailureRule } from './error-policy'
+import { completeFileSync, recordFileSyncAttempt } from '../metrics'
 
 export { ERROR_POLICY } from './error-policy'
 
@@ -736,6 +737,7 @@ async function transferRunnerTreeToPod(
 ): Promise<void> {
   let attempt = 0
   while (true) {
+    recordFileSyncAttempt('runner_to_pod')
     try {
       let directSucceeded = false
       if (
@@ -833,6 +835,24 @@ async function transferRunnerTreeToPod(
 }
 
 export async function execCpToPod(
+  podName: string,
+  runnerPath: string,
+  containerPath: string,
+  options: ExecCpToPodOptions = {}
+): Promise<void> {
+  const startedAt = Date.now()
+  let syncError: unknown = undefined
+  try {
+    await execCpToPodImpl(podName, runnerPath, containerPath, options)
+  } catch (error) {
+    syncError = error
+    throw error
+  } finally {
+    await completeFileSync('runner_to_pod', Date.now() - startedAt, syncError)
+  }
+}
+
+async function execCpToPodImpl(
   podName: string,
   runnerPath: string,
   containerPath: string,
@@ -2215,6 +2235,23 @@ export async function execCpFromPod(
   containerPath: string,
   parentRunnerPath: string
 ): Promise<void> {
+  const startedAt = Date.now()
+  let syncError: unknown = undefined
+  try {
+    await execCpFromPodImpl(podName, containerPath, parentRunnerPath)
+  } catch (error) {
+    syncError = error
+    throw error
+  } finally {
+    await completeFileSync('pod_to_runner', Date.now() - startedAt, syncError)
+  }
+}
+
+async function execCpFromPodImpl(
+  podName: string,
+  containerPath: string,
+  parentRunnerPath: string
+): Promise<void> {
   const basename = path.basename(containerPath)
   const targetRunnerPath = `${parentRunnerPath}/${basename}`
   core.debug(
@@ -2279,6 +2316,7 @@ export async function execCpFromPod(
     }
 
     attemptsMade = attempt
+    recordFileSyncAttempt('pod_to_runner')
     const progress: TransferProgress = { bytes: 0 }
     // Start from a clean staging area so a retry never mixes with partial
     // content left behind by a previous failed attempt.
