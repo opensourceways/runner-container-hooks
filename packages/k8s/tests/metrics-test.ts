@@ -9,6 +9,7 @@ import {
   classifyFileSyncFailure,
   completeFileSync,
   deleteFileSyncMetricsGroup,
+  fileSyncMetricsRetentionSeconds,
   recordFileSyncAttempt,
   renderFileSyncMetrics,
   resetFileSyncMetricsCache
@@ -71,6 +72,7 @@ describe('file sync metrics', () => {
     stateFile = path.join(workDir, 'state.json')
     const envKeys = [
       'RUNNER_HOOK_METRICS_STATE_FILE',
+      'RUNNER_HOOK_METRICS_RETENTION_SECONDS',
       'RUNNER_HOOK_PUSHGATEWAY_URL',
       'PUSHGATEWAY_URL',
       'RUNNER_HOOK_CLUSTER',
@@ -98,6 +100,20 @@ describe('file sync metrics', () => {
       }
     }
     fs.rmSync(workDir, { recursive: true, force: true })
+  })
+
+  it('parses file sync metrics retention seconds', () => {
+    expect(fileSyncMetricsRetentionSeconds()).toBe(0)
+    process.env['RUNNER_HOOK_METRICS_RETENTION_SECONDS'] = '300'
+    expect(fileSyncMetricsRetentionSeconds()).toBe(300)
+    process.env['RUNNER_HOOK_METRICS_RETENTION_SECONDS'] = '300.9'
+    expect(fileSyncMetricsRetentionSeconds()).toBe(300)
+    process.env['RUNNER_HOOK_METRICS_RETENTION_SECONDS'] = '0'
+    expect(fileSyncMetricsRetentionSeconds()).toBe(0)
+    process.env['RUNNER_HOOK_METRICS_RETENTION_SECONDS'] = '-5'
+    expect(fileSyncMetricsRetentionSeconds()).toBe(0)
+    process.env['RUNNER_HOOK_METRICS_RETENTION_SECONDS'] = 'invalid'
+    expect(fileSyncMetricsRetentionSeconds()).toBe(0)
   })
 
   it('classifies sync failures into low-cardinality reasons', () => {

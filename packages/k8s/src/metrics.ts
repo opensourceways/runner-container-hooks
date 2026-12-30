@@ -19,11 +19,14 @@
 // when RUNNER_HOOK_PUSHGATEWAY_URL (or PUSHGATEWAY_URL) is configured.
 //
 // Lifecycle / protection rules (review of backlog#3626):
-// - Groups are ephemeral: cleanupJob() DELETEs the pod's group when the runner
-//   pod tears down so dead pods do not accumulate ~42 series each in the
-//   central Pushgateway. The last snapshot can race the scrape, so consumers
-//   MUST bind freshness to push_time_seconds{job="ci_runner_hook"} (same
-//   convention as other probes) instead of trusting frozen counters.
+// - Groups are ephemeral: by default cleanupJob() DELETEs the pod's group when
+//   the runner pod tears down so dead pods do not accumulate ~42 series each
+//   in the central Pushgateway. When RUNNER_HOOK_METRICS_RETENTION_SECONDS > 0,
+//   cleanupJob() leaves the group for the central Pushgateway cleanup job to
+//   delete after that retention window so short-lived jobs get scraped.
+//   The last snapshot can race the scrape, so consumers MUST bind freshness
+//   to push_time_seconds{job="ci_runner_hook"} (same convention as other
+//   probes) instead of trusting frozen counters.
 // - Pushing is bounded: 3s timeout per PUT, and 3 consecutive failures open a
 //   5-minute per-pod circuit breaker persisted in the state file so an
 //   unreachable Pushgateway cannot add 3s to every file sync.
@@ -118,6 +121,18 @@ export function fileSyncPod(): string {
   return (
     envValue('ACTIONS_RUNNER_POD_NAME') || envValue('HOSTNAME') || 'unknown'
   )
+}
+
+export function fileSyncMetricsRetentionSeconds(): number {
+  const raw = envValue('RUNNER_HOOK_METRICS_RETENTION_SECONDS')
+  if (!raw) {
+    return 0
+  }
+  const value = Number(raw)
+  if (!Number.isFinite(value) || value <= 0) {
+    return 0
+  }
+  return Math.floor(value)
 }
 
 function newPhaseState(): PhaseState {
