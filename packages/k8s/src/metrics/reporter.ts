@@ -111,6 +111,23 @@ export class MetricsReporter {
   }
 
   /**
+   * Persists the snapshot without pushing. Used when a hook wants a counter
+   * on disk early (e.g. at invocation start) so a later crash in the same
+   * process cannot lose it; the next publish() carries it to the Pushgateway.
+   * Never throws.
+   */
+  persist(state: PersistedMetricsState): void {
+    const statePath = metricsStateFilePath()
+    try {
+      writeStateFile(statePath, state)
+    } catch (saveError) {
+      core.debug(
+        `${this.options.logPrefix} failed to persist state ${statePath}: ${errorText(saveError)}`
+      )
+    }
+  }
+
+  /**
    * Persists the snapshot, then pushes the union of all domains. Pushes are
    * bounded by the per-group circuit breaker. Never throws: metrics are
    * best-effort and must not fail a job step.
@@ -119,13 +136,7 @@ export class MetricsReporter {
     const prefix = this.options.logPrefix
     const statePath = metricsStateFilePath()
     try {
-      try {
-        writeStateFile(statePath, state)
-      } catch (saveError) {
-        core.debug(
-          `${prefix} failed to persist state ${statePath}: ${errorText(saveError)}`
-        )
-      }
+      this.persist(state)
       const url = pushgatewayUrl()
       if (!url) {
         return

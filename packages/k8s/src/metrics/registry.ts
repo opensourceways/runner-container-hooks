@@ -56,6 +56,62 @@ export interface HistogramRow extends HistogramSample {
   labels: LabelSet
 }
 
+/** Persisted histogram accumulator shared by the metric domains. */
+export interface HistogramState {
+  count: number
+  sum: number
+  // Raw observation count per finite bucket bound (non-cumulative).
+  buckets: number[]
+}
+
+export function newHistogramState(bounds: readonly number[]): HistogramState {
+  return { count: 0, sum: 0, buckets: bounds.map(() => 0) }
+}
+
+/** Defensive read of a persisted histogram; anything odd becomes zero. */
+export function normalizeHistogramState(
+  raw: unknown,
+  bounds: readonly number[]
+): HistogramState {
+  const state = newHistogramState(bounds)
+  if (!raw || typeof raw !== 'object') {
+    return state
+  }
+  const source = raw as Record<string, unknown>
+  const number = (value: unknown): number =>
+    typeof value === 'number' && Number.isFinite(value) && value >= 0
+      ? value
+      : 0
+  state.count = number(source.count)
+  state.sum = number(source.sum)
+  if (Array.isArray(source.buckets)) {
+    for (let i = 0; i < state.buckets.length; i++) {
+      state.buckets[i] = number(source.buckets[i])
+    }
+  }
+  return state
+}
+
+export function observeHistogramState(
+  state: HistogramState,
+  bounds: readonly number[],
+  value: number
+): void {
+  state.count += 1
+  state.sum += value
+  const index = histogramBucketIndex(bounds, value)
+  if (index >= 0) {
+    state.buckets[index] += 1
+  }
+}
+
+export function histogramRow(
+  labels: LabelSet,
+  state: HistogramState
+): HistogramRow {
+  return { labels, buckets: state.buckets, count: state.count, sum: state.sum }
+}
+
 /** Index of the first bound that covers `value`; -1 means +Inf only. */
 export function histogramBucketIndex(
   bounds: readonly number[],

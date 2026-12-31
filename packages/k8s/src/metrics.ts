@@ -44,16 +44,47 @@ import {
 import {
   classifyFileSyncFailure,
   createFileSyncMetrics,
+  FILE_SYNC_ATTEMPT_RESULTS,
   FILE_SYNC_DURATION_BUCKETS,
   FILE_SYNC_FAILURE_REASONS,
   FILE_SYNC_METRICS_DOMAIN,
   FILE_SYNC_PHASES,
+  FileSyncFailureDetails,
   FileSyncPhase,
   newPhaseState,
   newFileSyncState,
   normalizeFileSyncState,
   renderFileSyncMetrics
 } from './metrics/domains/file-sync'
+import {
+  createHookLifecycleMetrics,
+  HOOK_ERROR_KINDS,
+  HOOK_NAMES,
+  HookName
+} from './metrics/domains/hook-lifecycle'
+import {
+  createK8sApiMetrics,
+  K8S_OPERATIONS,
+  K8S_RESULTS
+} from './metrics/domains/k8s-api'
+import {
+  createPodOnlineMetrics,
+  POD_ONLINE_REASONS,
+  PodOnlineOutcome,
+  summarizePodStatus
+} from './metrics/domains/pod-online'
+import {
+  createStepOutcomeMetrics,
+  STEP_EXIT_CODES,
+  STEP_KINDS,
+  STEP_REASONS,
+  StepKind
+} from './metrics/domains/step-exit'
+import {
+  emitHookEvent,
+  HOOK_EVENT_PREFIX,
+  hookEventsEnabled
+} from './metrics/events'
 import { errorText } from './metrics/errors'
 import {
   buildPushgatewayGroupUrl,
@@ -65,25 +96,51 @@ import { getHookMetricsReporter, HOOK_METRICS_JOB } from './metrics/reporter'
 
 export {
   classifyFileSyncFailure,
+  emitHookEvent,
   errorText,
+  FILE_SYNC_ATTEMPT_RESULTS,
   FILE_SYNC_DURATION_BUCKETS,
   FILE_SYNC_FAILURE_REASONS,
   FILE_SYNC_METRICS_DOMAIN,
   FILE_SYNC_PHASES,
+  hookEventsEnabled,
+  HOOK_ERROR_KINDS,
+  HOOK_EVENT_PREFIX,
+  HOOK_NAMES,
+  K8S_OPERATIONS,
+  K8S_RESULTS,
   newPhaseState,
   newFileSyncState,
   normalizeFileSyncState,
+  POD_ONLINE_REASONS,
   PUSH_CIRCUIT_FAILURE_THRESHOLD,
   PUSH_CIRCUIT_OPEN_MS,
   PUSH_TIMEOUT_MS,
-  renderFileSyncMetrics
+  renderFileSyncMetrics,
+  STEP_EXIT_CODES,
+  summarizePodStatus,
+  STEP_KINDS,
+  STEP_REASONS
 }
 export type {
+  FileSyncAttemptResult,
+  FileSyncFailureDetails,
   FileSyncFailureReason,
   FileSyncPhase,
   FileSyncState,
   PhaseState
 } from './metrics/domains/file-sync'
+export type { HookErrorKind, HookName } from './metrics/domains/hook-lifecycle'
+export type { K8sOperation, K8sResult } from './metrics/domains/k8s-api'
+export type {
+  PodOnlineFailureReason,
+  PodOnlineOutcome
+} from './metrics/domains/pod-online'
+export type {
+  StepExitCode,
+  StepKind,
+  StepReason
+} from './metrics/domains/step-exit'
 export type { MetricsDomain, MetricsReporter } from './metrics/reporter'
 
 // Environment accessors. The file-sync names predate the shared layer and are
@@ -140,7 +197,56 @@ export function recordFileSyncAttempt(phase: FileSyncPhase): void {
 export async function completeFileSync(
   phase: FileSyncPhase,
   durationMs: number,
-  error?: unknown
+  error?: unknown,
+  details?: FileSyncFailureDetails
 ): Promise<void> {
-  await fileSyncMetrics.complete(phase, durationMs, error)
+  await fileSyncMetrics.complete(phase, durationMs, error, details)
+}
+
+// Every domain below shares the reporter (one state file, one PUT per publish)
+// with file sync; adding a domain = create its metrics here + export entries.
+const reporter = getHookMetricsReporter()
+const hookLifecycleMetrics = createHookLifecycleMetrics(reporter)
+const k8sApiMetrics = createK8sApiMetrics(reporter)
+const podOnlineMetrics = createPodOnlineMetrics(reporter)
+const stepOutcomeMetrics = createStepOutcomeMetrics(reporter)
+
+/**
+ * Runs one hook invocation (the four commands dispatched by index.ts):
+ * counts the invocation up front, counts an uncaught error, and publishes
+ * the snapshot before returning, because the dispatcher calls process.exit()
+ * right after, which would cut off an in-flight push.
+ */
+export async function runWithHookMetrics<T>(
+  hook: HookName,
+  fn: () => Promise<T>
+): Promise<T> {
+  return hookLifecycleMetrics.run(hook, fn)
+}
+
+/** Wraps a @kubernetes/client-node API object so its calls are counted. */
+export function trackK8sApi<T extends object>(api: T): T {
+  return k8sApiMetrics.wrapApi(api)
+}
+
+/** Counts one Kubernetes API call made without a wrapped client. */
+export async function trackK8sCall<T>(
+  method: string,
+  call: () => Promise<T>
+): Promise<T> {
+  return k8sApiMetrics.track(method, call)
+}
+
+/** Records the outcome of prepare-job's wait for the job pod. */
+export function recordPodOnline(outcome: PodOnlineOutcome): void {
+  podOnlineMetrics.record(outcome)
+}
+
+/** Records how one job step process ended. */
+export function recordStepOutcome(
+  kind: StepKind,
+  exitCode: number,
+  terminated?: { reason?: string; exitCode?: number }
+): void {
+  stepOutcomeMetrics.record(kind, exitCode, terminated)
 }

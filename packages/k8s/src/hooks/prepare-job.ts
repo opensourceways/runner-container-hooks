@@ -15,7 +15,8 @@ import {
   waitForPodPhases,
   getPrepareJobTimeoutSeconds,
   execCpToPod,
-  execPodStep
+  execPodStep,
+  getPodByName
 } from '../k8s'
 import {
   CONTAINER_VOLUMES,
@@ -28,6 +29,7 @@ import {
   fixArgs,
   prepareJobScript
 } from '../k8s/utils'
+import { recordPodOnline } from '../metrics'
 import {
   CONTAINER_EXTENSION_PREFIX,
   getJobPodName,
@@ -177,6 +179,7 @@ async function prepareJobImpl(
     prepareScript = prepareJobScript(args.container.userMountVolumes || [])
   }
 
+  const onlineWaitStartedAt = Date.now()
   try {
     await waitForPodPhases(
       createdPod.metadata.name,
@@ -184,7 +187,18 @@ async function prepareJobImpl(
       new Set([PodPhase.PENDING]),
       getPrepareJobTimeoutSeconds()
     )
+    recordPodOnline({
+      durationMs: Date.now() - onlineWaitStartedAt,
+      jobPod: createdPod.metadata.name
+    })
   } catch (err) {
+    recordPodOnline({
+      durationMs: Date.now() - onlineWaitStartedAt,
+      error: err,
+      jobPod: createdPod.metadata.name,
+      // Best-effort pod status for the failure event; the pod may be gone.
+      pod: await getPodByName(createdPod.metadata.name).catch(() => undefined)
+    })
     await prunePods()
     // Unwrap nested "Error: " prefix so the message renders as:
     //   pod failed to come online:
