@@ -1377,6 +1377,20 @@ function createStagingSink(
     writeStream.on('close', () => openWriteStreams.delete(writeStream))
     return writeStream
   }) as typeof fs.createWriteStream
+  // tar-fs runs mkdir for every entry before opening its write stream. After
+  // an abort a late mkdir would re-create the staging directory the caller
+  // has just removed, so it becomes a no-op as well.
+  trackingFs.mkdir = ((
+    dirPath: fs.PathLike,
+    options: fs.MakeDirectoryOptions,
+    callback: fs.NoParamCallback
+  ) => {
+    if (aborted) {
+      callback(null)
+      return
+    }
+    fs.mkdir(dirPath, options, callback)
+  }) as unknown as typeof fs.mkdir
 
   const writerStream = tar.extract(stagingRoot, { fs: trackingFs })
 
