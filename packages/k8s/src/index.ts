@@ -12,6 +12,7 @@ import {
   runContainerStep,
   runScriptStep
 } from './hooks'
+import { runWithHookMetrics } from './metrics'
 import { isAuthPermissionsOK, namespace, requiredPermissions } from './k8s'
 
 async function run(): Promise<void> {
@@ -32,17 +33,25 @@ async function run(): Promise<void> {
 
     let exitCode = 0
     switch (command) {
+      // runWithHookMetrics counts the invocation, counts an uncaught error and
+      // publishes the metrics snapshot before the process.exit() below.
       case Command.PrepareJob:
-        await prepareJob(args as PrepareJobArgs, responseFile)
+        await runWithHookMetrics('prepare-job', async () =>
+          prepareJob(args as PrepareJobArgs, responseFile)
+        )
         return process.exit(0)
       case Command.CleanupJob:
-        await cleanupJob()
+        await runWithHookMetrics('cleanup-job', async () => cleanupJob())
         return process.exit(0)
       case Command.RunScriptStep:
-        await runScriptStep(args as RunScriptStepArgs, state)
+        await runWithHookMetrics('run-script-step', async () =>
+          runScriptStep(args as RunScriptStepArgs, state)
+        )
         return process.exit(0)
       case Command.RunContainerStep:
-        exitCode = await runContainerStep(args as RunContainerStepArgs)
+        exitCode = await runWithHookMetrics('run-container-step', async () =>
+          runContainerStep(args as RunContainerStepArgs)
+        )
         return process.exit(exitCode)
       default:
         throw new Error(`Command not recognized: ${command}`)

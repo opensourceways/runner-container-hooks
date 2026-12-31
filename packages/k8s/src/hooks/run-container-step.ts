@@ -24,6 +24,7 @@ import {
   DEFAULT_CONTAINER_ENTRY_POINT_ARGS,
   writeContainerStepScript
 } from '../k8s/utils'
+import { recordStepOutcome } from '../metrics'
 import {
   getJobPodName,
   getStepPodName,
@@ -116,6 +117,7 @@ export async function runContainerStep(
         JOB_CONTAINER_NAME
       )
       if (code === 0) {
+        recordStepOutcome('container', 0)
         return 0
       }
       // Non-zero exit: surface a structured error so the user can tell whether
@@ -186,6 +188,9 @@ async function classifyScriptError(
       s => s.name === JOB_CONTAINER_NAME
     )
     const term = cs?.state?.terminated
+    // Recorded here (and in the catch below) so every failed container step
+    // is counted exactly once, with the terminated reason when known.
+    recordStepOutcome('container', exitCode, term)
     if (term) {
       const reason = term.reason ?? 'Completed'
       const isContainerFault =
@@ -218,6 +223,7 @@ async function classifyScriptError(
     }
   } catch {
     // pod already gone or API error — default hint
+    recordStepOutcome('container', exitCode)
     errors.push(`  → please check your script for errors`)
   }
 

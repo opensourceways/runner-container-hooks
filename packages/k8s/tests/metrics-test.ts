@@ -10,6 +10,7 @@ import {
   completeFileSync,
   deleteFileSyncMetricsGroup,
   fileSyncMetricsRetentionSeconds,
+  newFileSyncState,
   recordFileSyncAttempt,
   renderFileSyncMetrics,
   resetFileSyncMetricsCache
@@ -131,21 +132,41 @@ describe('file sync metrics', () => {
         )
       )
     ).toBe('listing_mismatch')
+    // The final cpFromPod error wraps the last attempt's cause.
     expect(
       classifyFileSyncFailure(
         new Error(
-          'execCpFromPod: incomplete transfer of /__w/_temp from pod runner-1 after 5 attempt(s), 12 bytes received (overall deadline exceeded)'
+          'execCpFromPod: incomplete transfer of /__w/_temp from pod runner-1 after 5 attempt(s), 12 bytes received (overall deadline exceeded); the runner-side copy was left untouched'
         )
       )
-    ).toBe('transfer_timeout')
+    ).toBe('timeout')
+    expect(
+      classifyFileSyncFailure(
+        new Error(
+          'execCpFromPod: incomplete transfer of /__w/_temp from pod runner-1 after 5 attempt(s), 12 bytes received (transfer timed out after 30000ms (12 bytes received)); the runner-side copy was left untouched'
+        )
+      )
+    ).toBe('timeout')
     expect(classifyFileSyncFailure(new Error('Unexpected end of data'))).toBe(
-      'transfer_timeout'
+      'incomplete_transfer'
     )
+    expect(classifyFileSyncFailure('ECONNRESET')).toBe('connection_reset')
     expect(
       classifyFileSyncFailure(
         new Error('exec dial error: connect ECONNREFUSED')
       )
-    ).toBe('exec_error')
+    ).toBe('connection_reset')
+    expect(
+      classifyFileSyncFailure(
+        new Error('write ENOSPC: no space left on device')
+      )
+    ).toBe('disk_full')
+    expect(
+      classifyFileSyncFailure(new Error('pod runner-1 is terminated'))
+    ).toBe('pod_terminated')
+    expect(
+      classifyFileSyncFailure(new Error('container "job" is ContainerCreating'))
+    ).toBe('pod_initializing')
     expect(classifyFileSyncFailure('random failure')).toBe('exec_error')
   })
 
@@ -192,10 +213,13 @@ describe('file sync metrics', () => {
       )
       expect(last.headers['content-type']).toContain('text/plain')
       expect(last.body).toContain(
-        'ci_runner_hook_file_sync_attempts_total{phase="runner_to_pod"} 2'
+        'ci_runner_hook_file_sync_attempts_total{phase="runner_to_pod",result="success"} 1'
       )
       expect(last.body).toContain(
-        'ci_runner_hook_file_sync_attempts_total{phase="pod_to_runner"} 1'
+        'ci_runner_hook_file_sync_attempts_total{phase="runner_to_pod",result="failure"} 1'
+      )
+      expect(last.body).toContain(
+        'ci_runner_hook_file_sync_attempts_total{phase="pod_to_runner",result="failure"} 1'
       )
       expect(last.body).toContain(
         'ci_runner_hook_file_sync_failures_total{phase="pod_to_runner",reason="listing_mismatch"} 1'
@@ -241,34 +265,17 @@ describe('file sync metrics', () => {
   })
 
   it('renders cumulative buckets and an explicit +Inf bucket', () => {
-    const text = renderFileSyncMetrics({
-      version: 1,
-      phases: {
-        runner_to_pod: {
-          attempts: 3,
-          failures: {
-            listing_mismatch: 1,
-            transfer_timeout: 2,
-            exec_error: 3
-          },
-          durationCount: 3,
-          durationSum: 4.5,
-          durationBuckets: [1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-        },
-        pod_to_runner: {
-          attempts: 0,
-          failures: {
-            listing_mismatch: 0,
-            transfer_timeout: 0,
-            exec_error: 0
-          },
-          durationCount: 0,
-          durationSum: 0,
-          durationBuckets: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-        }
-      },
-      push: { consecutiveFailures: 0, circuitOpenUntil: 0 }
-    })
+    const phases = newFileSyncState()
+    phases.runner_to_pod.attempts = 3
+    phases.runner_to_pod.succeeded = 1
+    phases.runner_to_pod.failures.listing_mismatch = 1
+    phases.runner_to_pod.failures.timeout = 2
+    phases.runner_to_pod.durationCount = 3
+    phases.runner_to_pod.durationSum = 4.5
+    phases.runner_to_pod.durationBuckets = [
+      1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    ]
+    const text = renderFileSyncMetrics({ phases })
     expect(text).toContain(
       'ci_runner_hook_file_sync_duration_seconds_bucket{phase="runner_to_pod",le="0.1"} 1'
     )
@@ -308,10 +315,45 @@ describe('file sync metrics', () => {
     }
   })
 
+  it('emits one file_sync_failure event carrying the caller details', async () => {
+    const lines: string[] = []
+    const write = jest
+      .spyOn(process.stdout, 'write')
+      .mockImplementation((chunk: string | Uint8Array): boolean => {
+        lines.push(String(chunk))
+        return true
+      })
+    try {
+      delete process.env['RUNNER_HOOK_EVENTS']
+      await completeFileSync('pod_to_runner', 20, new Error('ECONNRESET'), {
+        job_pod: 'job-1',
+        path: '/__w/_temp',
+        pod_phase: 'Running'
+      })
+      const events = lines
+        .filter(line => line.startsWith('runner-hook-event '))
+        .map(line => JSON.parse(line.slice('runner-hook-event '.length)))
+      expect(events).toEqual([
+        expect.objectContaining({
+          event: 'file_sync_failure',
+          phase: 'pod_to_runner',
+          reason: 'connection_reset',
+          message: 'ECONNRESET',
+          job_pod: 'job-1',
+          path: '/__w/_temp',
+          pod_phase: 'Running'
+        })
+      ])
+      expect(events[0].duration_ms).toBe(20)
+    } finally {
+      write.mockRestore()
+    }
+  })
+
   it('skips pushing when no pushgateway URL is configured', async () => {
     await completeFileSync('pod_to_runner', 20, new Error('ECONNRESET'))
     const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
-    expect(saved.phases.pod_to_runner.failures.transfer_timeout).toBe(1)
+    expect(saved.phases.pod_to_runner.failures.connection_reset).toBe(1)
     expect(saved.phases.pod_to_runner.durationCount).toBe(1)
   })
 

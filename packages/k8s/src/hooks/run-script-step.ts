@@ -8,6 +8,7 @@ import {
   execPodStepWithOutput
 } from '../k8s'
 import { writeRunScript } from '../k8s/utils'
+import { recordStepOutcome } from '../metrics'
 import { JOB_CONTAINER_NAME } from './constants'
 import { dirname } from 'path'
 import * as shlex from 'shlex'
@@ -88,6 +89,9 @@ export async function runScriptStep(
       state.jobPod,
       JOB_CONTAINER_NAME
     )
+    // Script steps do not read the container's terminated state; the exit
+    // code alone decides the reason label.
+    recordStepOutcome('script', code)
     if (code !== 0) {
       throw new Error(formatScriptError(code, output))
     }

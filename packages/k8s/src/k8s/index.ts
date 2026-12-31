@@ -34,7 +34,13 @@ import {
 } from './utils'
 import * as shlex from 'shlex'
 import { ERROR_POLICY, FailureRule } from './error-policy'
-import { completeFileSync, recordFileSyncAttempt } from '../metrics'
+import {
+  completeFileSync,
+  FileSyncFailureDetails,
+  recordFileSyncAttempt,
+  summarizePodStatus,
+  trackK8sApi
+} from '../metrics'
 
 export { ERROR_POLICY } from './error-policy'
 
@@ -42,9 +48,12 @@ const kc = new k8s.KubeConfig()
 
 kc.loadFromDefault()
 
-const k8sApi = kc.makeApiClient(k8s.CoreV1Api)
-const k8sBatchV1Api = kc.makeApiClient(k8s.BatchV1Api)
-const k8sAuthorizationV1Api = kc.makeApiClient(k8s.AuthorizationV1Api)
+// trackK8sApi counts every call (operation, result, duration) transparently.
+const k8sApi = trackK8sApi(kc.makeApiClient(k8s.CoreV1Api))
+const k8sBatchV1Api = trackK8sApi(kc.makeApiClient(k8s.BatchV1Api))
+const k8sAuthorizationV1Api = trackK8sApi(
+  kc.makeApiClient(k8s.AuthorizationV1Api)
+)
 
 const DEFAULT_WAIT_FOR_POD_TIME_SECONDS = ERROR_POLICY.prepareJobTimeoutSeconds
 
@@ -848,8 +857,32 @@ export async function execCpToPod(
     syncError = error
     throw error
   } finally {
-    await completeFileSync('runner_to_pod', Date.now() - startedAt, syncError)
+    await completeFileSync(
+      'runner_to_pod',
+      Date.now() - startedAt,
+      syncError,
+      syncError === undefined
+        ? undefined
+        : await fileSyncFailureDetails(podName, containerPath)
+    )
   }
+}
+
+/** Context for the file_sync_failure event: pod identity + best-effort status. */
+async function fileSyncFailureDetails(
+  podName: string,
+  containerPath: string
+): Promise<FileSyncFailureDetails> {
+  const details: FileSyncFailureDetails = {
+    job_pod: podName,
+    path: containerPath
+  }
+  try {
+    Object.assign(details, summarizePodStatus(await getPodByName(podName)))
+  } catch {
+    // best effort: the pod may already be gone
+  }
+  return details
 }
 
 async function execCpToPodImpl(
@@ -1377,6 +1410,20 @@ function createStagingSink(
     writeStream.on('close', () => openWriteStreams.delete(writeStream))
     return writeStream
   }) as typeof fs.createWriteStream
+  // tar-fs runs mkdir for every entry before opening its write stream. After
+  // an abort a late mkdir would re-create the staging directory the caller
+  // has just removed, so it becomes a no-op as well.
+  trackingFs.mkdir = ((
+    dirPath: fs.PathLike,
+    options: fs.MakeDirectoryOptions,
+    callback: fs.NoParamCallback
+  ) => {
+    if (aborted) {
+      callback(null)
+      return
+    }
+    fs.mkdir(dirPath, options, callback)
+  }) as unknown as typeof fs.mkdir
 
   const writerStream = tar.extract(stagingRoot, { fs: trackingFs })
 
@@ -2243,7 +2290,14 @@ export async function execCpFromPod(
     syncError = error
     throw error
   } finally {
-    await completeFileSync('pod_to_runner', Date.now() - startedAt, syncError)
+    await completeFileSync(
+      'pod_to_runner',
+      Date.now() - startedAt,
+      syncError,
+      syncError === undefined
+        ? undefined
+        : await fileSyncFailureDetails(podName, containerPath)
+    )
   }
 }
 
